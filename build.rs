@@ -22,6 +22,7 @@ fn build_cuda_libs() {
         .file("kernels/utils.cu")
         .file("kernels/vanity.cu")
         .file("kernels/vanity_keypair.cu")
+        .file("kernels/mldsa44.cu")
         .file("kernels/base58.cu")
         .file("kernels/sha256.cu")
         .flag("-cudart=static");

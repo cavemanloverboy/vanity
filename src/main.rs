@@ -1,4 +1,5 @@
 mod fast;
+pub mod mldsa44;
 
 #[cfg(all(feature = "metal", not(target_os = "macos")))]
 compile_error!("the metal feature requires macOS");
@@ -50,6 +51,8 @@ pub enum Command {
     Grind(GrindArgs),
     GrindKeypair(GrindKeypairArgs),
     GrindDoppler(DopplerArgs),
+    GrindMldsa44(GrindMldsa44Args),
+    GrindMldsa44Doppler(Mldsa44DopplerArgs),
     Verify(VerifyArgs),
     #[cfg(feature = "deploy")]
     Deploy(DeployArgs),
@@ -138,6 +141,61 @@ pub struct DopplerArgs {
     /// 32-bit values (1-4). Higher is exponentially rarer.
     #[clap(long, default_value_t = 1)]
     pub segments: u8,
+
+    /// Number of gpus to use for mining (defaults to all detected GPUs)
+    #[clap(long)]
+    #[cfg(feature = "gpu")]
+    pub num_gpus: Option<u32>,
+
+    /// Number of cpu threads to use for mining
+    #[clap(long, default_value_t = 0)]
+    pub num_cpus: u32,
+
+    /// Number of matching keypairs to find before stopping
+    #[clap(long, default_value_t = 1)]
+    pub count: u32,
+}
+
+#[derive(Debug, Parser)]
+pub struct GrindMldsa44Args {
+    #[clap(flatten)]
+    pub spec: PatternArgs,
+
+    /// Require the canonical (largest) off-curve PDA bump instead of any valid
+    /// off-curve bump in [0, 255]. Wallet-preferred, ~50-100x slower.
+    #[clap(long, default_value_t = false)]
+    pub canonical_bump: bool,
+
+    /// Number of gpus to use for mining (defaults to all detected GPUs)
+    #[clap(long)]
+    #[cfg(feature = "gpu")]
+    pub num_gpus: Option<u32>,
+
+    /// Number of cpu threads to use for mining
+    #[clap(long, default_value_t = 0)]
+    pub num_cpus: u32,
+
+    /// Stop once every --pattern has this many matches
+    #[clap(long, default_value_t = 1)]
+    pub count: u32,
+
+    /// Keep collecting each --pattern up to this many while waiting
+    /// for --count. Defaults to --count.
+    #[clap(long)]
+    pub max_count: Option<u32>,
+}
+
+#[derive(Debug, Parser)]
+pub struct Mldsa44DopplerArgs {
+    /// How many of the four 8-byte address segments must be sign-extendable
+    /// 32-bit values (1-4). Higher is exponentially rarer.
+    #[clap(long, default_value_t = 1)]
+    pub segments: u8,
+
+    /// Require the canonical (largest) off-curve PDA bump instead of any valid
+    /// off-curve bump in [0, 255].
+    #[clap(long, default_value_t = false)]
+    pub canonical_bump: bool,
 
     /// Number of gpus to use for mining (defaults to all detected GPUs)
     #[clap(long)]
@@ -955,6 +1013,8 @@ fn main() {
         Command::Grind(args) => grind(args),
         Command::GrindKeypair(args) => grind_keypair(args),
         Command::GrindDoppler(args) => grind_doppler(args),
+        Command::GrindMldsa44(args) => grind_mldsa44(args),
+        Command::GrindMldsa44Doppler(args) => grind_mldsa44_doppler(args),
         Command::Verify(args) => verify(args),
         #[cfg(feature = "deploy")]
         Command::Deploy(args) => deploy(args),
@@ -1099,6 +1159,7 @@ fn grind(mut args: GrindArgs) {
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let spec = Arc::new(spec);
+    let _ = &spec;
 
     #[cfg(feature = "gpu")]
     let gpu_thread = if num_gpus > 0 {
@@ -1295,6 +1356,7 @@ fn grind_keypair(mut args: GrindKeypairArgs) {
     };
     #[cfg(feature = "gpu")]
     let spec = Arc::new(spec);
+    let _ = &spec;
     #[cfg(not(feature = "gpu"))]
     let _ = spec;
 
@@ -1573,6 +1635,458 @@ fn grind_doppler(mut args: DopplerArgs) {
     );
 }
 
+// ─── grind-mldsa44 & grind-mldsa44-doppler ──────────────────────────────────
+
+fn save_mldsa44_seed(seed: &[u8; 32], addr_str: &str) {
+    let path = format!("{addr_str}.json");
+    let json = format!("{:?}", seed.as_slice());
+
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    match opts
+        .open(&path)
+        .and_then(|mut f| f.write_all(json.as_bytes()))
+    {
+        Ok(_) => eprintln!("keypair seed generated at: ./{}", path),
+        Err(err) => {
+            eprintln!("failed to write keypair seed to {path}: {err}")
+        }
+    }
+}
+
+#[cfg(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal")))]
+fn init_mldsa44_gpu_devices(
+    num_gpus: u32,
+    init: impl Fn(u32) -> *mut c_void,
+) -> Vec<GpuCtx> {
+    if num_gpus == 0 {
+        return Vec::new();
+    }
+    eprint!("initializing ml-dsa-44 gpu pipeline…");
+    let _ = std::io::stderr().flush();
+    let t0 = Instant::now();
+    let contexts = (0..num_gpus).map(|id| GpuCtx(init(id))).collect();
+    eprintln!(
+        " ready ({})",
+        format_duration(t0.elapsed().as_secs_f64())
+    );
+    contexts
+}
+
+fn grind_mldsa44(mut args: GrindMldsa44Args) {
+    check_write_permissions();
+    maybe_update_num_cpus(&mut args.num_cpus);
+    #[cfg(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal")))]
+    let num_gpus = resolve_num_gpus(args.num_gpus);
+    #[cfg(all(feature = "gpu", any(feature = "opencl", feature = "metal")))]
+    let num_gpus = {
+        let _ = args.num_gpus;
+        eprintln!("note: GPU acceleration for grind-mldsa44 is currently CUDA-only; running on CPU");
+        0u32
+    };
+
+    let mode = if args.canonical_bump {
+        mldsa44::BumpMode::Canonical
+    } else {
+        mldsa44::BumpMode::Any
+    };
+    let bump_label = match mode {
+        mldsa44::BumpMode::Any => "any off-curve bump (0..=255)",
+        mldsa44::BumpMode::Canonical => "canonical bump (largest off-curve)",
+    };
+
+    let spec = resolve_spec(&args.spec);
+    let (target_count, max_count) =
+        resolve_counts(args.count, args.max_count);
+    start_grind(spec.patterns.len());
+    let mut live = spec.live_targets(target_count, max_count);
+    if mode == mldsa44::BumpMode::Any {
+        // Each candidate bump has ~50% probability of being off-curve.
+        for row in &mut live.rows {
+            row.probability *= 0.5;
+            row.expected *= 2.0;
+        }
+    }
+
+    #[cfg(feature = "gpu")]
+    eprintln!(
+        "using {} cpus, {} gpus (cpu backend: {}, mode: {})",
+        args.num_cpus,
+        num_gpus,
+        mldsa44::active_backend_name(),
+        bump_label
+    );
+    #[cfg(not(feature = "gpu"))]
+    eprintln!(
+        "using {} cpus (cpu backend: {}, mode: {})",
+        args.num_cpus,
+        mldsa44::active_backend_name(),
+        bump_label
+    );
+    eprintln!("{}", targets_header(target_count, max_count));
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let match_targets = {
+        let pairs = spec.pairs();
+        fast::MatchTargets::new(&pairs, spec.case_insensitive)
+    };
+    let spec = Arc::new(spec);
+    let _ = &spec;
+
+    #[cfg(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal")))]
+    let gpu_thread = if num_gpus > 0 {
+        let blob = match_targets.gpu_blob();
+        let canonical_flag = if args.canonical_bump { 1 } else { 0 };
+        let contexts = init_mldsa44_gpu_devices(num_gpus, |id| unsafe {
+            gpu_mldsa44_init(
+                id as i32,
+                blob.as_ptr(),
+                blob.len() as u64,
+                spec.case_insensitive,
+                canonical_flag,
+            )
+        });
+        let spec_gpu = Arc::clone(&spec);
+        Some(
+            thread::Builder::new()
+                .name("gpu_mldsa44_mgr".into())
+                .spawn(move || {
+                    run_gpu_workers::<48>(
+                        contexts,
+                        GpuOps {
+                            launch: gpu_mldsa44_launch,
+                            query: gpu_mldsa44_query,
+                            read: gpu_mldsa44_read,
+                            destroy: gpu_mldsa44_destroy,
+                            set_active_mask: Some(
+                                gpu_mldsa44_set_active_mask,
+                            ),
+                        },
+                        || done(target_count),
+                        |i, out, time_sec| {
+                            if out[..32].iter().all(|&b| b == 0) {
+                                return;
+                            }
+                            let found_seed: [u8; 32] =
+                                out[..32].try_into().unwrap();
+                            let bump = out[32];
+                            let pk_hash =
+                                mldsa44::scalar::keygen_pk_hash(&found_seed);
+                            let Some(addr) =
+                                mldsa44::verify_bump(&pk_hash, bump, mode)
+                            else {
+                                return;
+                            };
+                            let addr_str = fd_bs58::encode_32(addr);
+                            let mask = spec_gpu.match_mask(&addr_str);
+                            if mask != 0 && credit_kinds(mask, max_count) {
+                                let is_canon = mldsa44::verify_bump(
+                                    &pk_hash,
+                                    bump,
+                                    mldsa44::BumpMode::Canonical,
+                                )
+                                .is_some();
+                                ui_with_match(|| {
+                                    eprintln!(
+                                        "gpu {} match: {} (bump: {}, canonical: {}) in {:.3}s",
+                                        i,
+                                        addr_str,
+                                        bump,
+                                        if is_canon { "yes" } else { "no" },
+                                        time_sec
+                                    );
+                                    eprintln!("address: {addr_str}");
+                                    save_mldsa44_seed(&found_seed, &addr_str);
+                                });
+                            }
+                        },
+                        max_count,
+                    )
+                })
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+
+    let grind_start = Instant::now();
+    ui_start(live, grind_start);
+    let reporter = spawn_ui_reporter(Arc::clone(&shutdown));
+
+    if args.num_cpus > 0 {
+        (0..args.num_cpus).into_par_iter().for_each(|i| {
+            let timer = Instant::now();
+            mldsa44::grind_vanity_worker(
+                &match_targets,
+                mode,
+                || unfilled_mask(max_count),
+                || done(target_count),
+                |n| {
+                    TOTAL_ATTEMPTS.fetch_add(n, Ordering::Relaxed);
+                },
+                |seed, bump, addr, mask| {
+                    if mask != 0 && credit_kinds(mask, max_count) {
+                        let pk_hash = mldsa44::scalar::keygen_pk_hash(seed);
+                        let is_canon = mldsa44::verify_bump(
+                            &pk_hash,
+                            bump,
+                            mldsa44::BumpMode::Canonical,
+                        )
+                        .is_some();
+                        let addr_str = fd_bs58::encode_32(*addr);
+                        let secs = timer.elapsed().as_secs_f64();
+                        ui_with_match(|| {
+                            eprintln!(
+                                "cpu {} match: {} (bump: {}, canonical: {}) in {:.3}s",
+                                i,
+                                addr_str,
+                                bump,
+                                if is_canon { "yes" } else { "no" },
+                                secs
+                            );
+                            eprintln!("address: {addr_str}");
+                            save_mldsa44_seed(seed, &addr_str);
+                        });
+                    }
+                },
+            );
+        });
+    } else {
+        while !done(target_count) {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal")))]
+    if let Some(t) = gpu_thread {
+        t.join().unwrap();
+    }
+
+    shutdown.store(true, Ordering::SeqCst);
+    reporter.join().unwrap();
+    ui_stop();
+
+    let total = TOTAL_ATTEMPTS.load(Ordering::Relaxed);
+    let elapsed = grind_start.elapsed().as_secs_f64().max(1e-9);
+    let rate = total as f64 / elapsed;
+    eprintln!(
+        "done: {} attempts in {} at {} attempts/sec",
+        total.to_formatted_string(&Locale::en),
+        format_duration(elapsed),
+        (rate as u64).to_formatted_string(&Locale::en)
+    );
+}
+
+fn grind_mldsa44_doppler(mut args: Mldsa44DopplerArgs) {
+    check_write_permissions();
+    maybe_update_num_cpus(&mut args.num_cpus);
+    #[cfg(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal")))]
+    let num_gpus = resolve_num_gpus(args.num_gpus);
+    #[cfg(all(feature = "gpu", any(feature = "opencl", feature = "metal")))]
+    let num_gpus = {
+        let _ = args.num_gpus;
+        eprintln!("note: GPU acceleration for grind-mldsa44-doppler is currently CUDA-only; running on CPU");
+        0u32
+    };
+    assert!(
+        (1..=4).contains(&args.segments),
+        "--segments must be between 1 and 4"
+    );
+
+    let mode = if args.canonical_bump {
+        mldsa44::BumpMode::Canonical
+    } else {
+        mldsa44::BumpMode::Any
+    };
+    let bump_label = match mode {
+        mldsa44::BumpMode::Any => "any off-curve bump (0..=255)",
+        mldsa44::BumpMode::Canonical => "canonical bump (largest off-curve)",
+    };
+
+    let target_count = args.count.max(1);
+    start_grind(1);
+    let raw_prob = doppler_probability(args.segments);
+    let prob = if mode == mldsa44::BumpMode::Any {
+        raw_prob * 0.5
+    } else {
+        raw_prob
+    };
+    let expected = if prob > 0.0 {
+        target_count as f64 / prob
+    } else {
+        f64::INFINITY
+    };
+
+    #[cfg(feature = "gpu")]
+    eprintln!(
+        "using {} cpus, {} gpus (cpu backend: {}, mode: {})",
+        args.num_cpus,
+        num_gpus,
+        mldsa44::active_backend_name(),
+        bump_label
+    );
+    #[cfg(not(feature = "gpu"))]
+    eprintln!(
+        "using {} cpus (cpu backend: {}, mode: {})",
+        args.num_cpus,
+        mldsa44::active_backend_name(),
+        bump_label
+    );
+    eprintln!(
+        "mldsa44 doppler: >= {} sign-extendable 32-bit segment(s) | probability: {:.6e} | expected: {} attempts",
+        args.segments,
+        prob,
+        (expected as u64).to_formatted_string(&Locale::en)
+    );
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let segments = args.segments as u32;
+
+    #[cfg(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal")))]
+    let gpu_thread = if num_gpus > 0 {
+        let canonical_flag = if args.canonical_bump { 1 } else { 0 };
+        let contexts = init_mldsa44_gpu_devices(num_gpus, |id| unsafe {
+            gpu_mldsa44_doppler_init(id as i32, segments, canonical_flag)
+        });
+        Some(
+            thread::Builder::new()
+                .name("gpu_mldsa44_doppler_mgr".into())
+                .spawn(move || {
+                    run_gpu_workers::<48>(
+                        contexts,
+                        GpuOps {
+                            launch: gpu_mldsa44_doppler_launch,
+                            query: gpu_mldsa44_doppler_query,
+                            read: gpu_mldsa44_doppler_read,
+                            destroy: gpu_mldsa44_doppler_destroy,
+                            set_active_mask: None,
+                        },
+                        || done(target_count),
+                        |i, out, time_sec| {
+                            if out[..32].iter().all(|&b| b == 0) {
+                                return;
+                            }
+                            let found_seed: [u8; 32] =
+                                out[..32].try_into().unwrap();
+                            let bump = out[32];
+                            let pk_hash =
+                                mldsa44::scalar::keygen_pk_hash(&found_seed);
+                            let Some(addr) =
+                                mldsa44::verify_bump(&pk_hash, bump, mode)
+                            else {
+                                return;
+                            };
+                            if doppler_count_segments(&addr) >= segments
+                                && credit_kinds(1, target_count)
+                            {
+                                let is_canon = mldsa44::verify_bump(
+                                    &pk_hash,
+                                    bump,
+                                    mldsa44::BumpMode::Canonical,
+                                )
+                                .is_some();
+                                let addr_str = fd_bs58::encode_32(addr);
+                                eprintln!(
+                                    "\r\x1b[Kgpu {} match: {} (bump: {}, canonical: {}) in {:.3}s",
+                                    i,
+                                    addr_str,
+                                    bump,
+                                    if is_canon { "yes" } else { "no" },
+                                    time_sec
+                                );
+                                print_doppler_result(&addr, &addr_str);
+                                save_mldsa44_seed(&found_seed, &addr_str);
+                            }
+                        },
+                        target_count,
+                    )
+                })
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+
+    let grind_start = Instant::now();
+    let reporter = spawn_hashrate_reporter(
+        Arc::clone(&shutdown),
+        expected,
+        grind_start,
+    );
+
+    if args.num_cpus > 0 {
+        (0..args.num_cpus).into_par_iter().for_each(|i| {
+            let timer = Instant::now();
+            mldsa44::grind_doppler_worker(
+                segments,
+                mode,
+                || done(target_count),
+                |n| {
+                    TOTAL_ATTEMPTS.fetch_add(n, Ordering::Relaxed);
+                },
+                |seed, bump, addr| {
+                    if doppler_count_segments(addr) >= segments
+                        && credit_kinds(1, target_count)
+                    {
+                        let pk_hash = mldsa44::scalar::keygen_pk_hash(seed);
+                        let is_canon = mldsa44::verify_bump(
+                            &pk_hash,
+                            bump,
+                            mldsa44::BumpMode::Canonical,
+                        )
+                        .is_some();
+                        let addr_str = fd_bs58::encode_32(*addr);
+                        let secs = timer.elapsed().as_secs_f64();
+                        let elapsed_global =
+                            grind_start.elapsed().as_secs_f64().max(1e-9);
+                        let total = TOTAL_ATTEMPTS.load(Ordering::Relaxed);
+                        let global_rate = total as f64 / elapsed_global;
+                        eprintln!(
+                            "\r\x1b[Kcpu {} match: {} (bump: {}, canonical: {}) in {:.3}s; {} attempts/sec",
+                            i,
+                            addr_str,
+                            bump,
+                            if is_canon { "yes" } else { "no" },
+                            secs,
+                            (global_rate as u64).to_formatted_string(&Locale::en)
+                        );
+                        print_doppler_result(addr, &addr_str);
+                        save_mldsa44_seed(seed, &addr_str);
+                    }
+                },
+            );
+        });
+    } else {
+        while !done(target_count) {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal")))]
+    if let Some(t) = gpu_thread {
+        t.join().unwrap();
+    }
+
+    shutdown.store(true, Ordering::SeqCst);
+    reporter.join().unwrap();
+
+    let total = TOTAL_ATTEMPTS.load(Ordering::Relaxed);
+    let elapsed = grind_start.elapsed().as_secs_f64().max(1e-9);
+    let rate = total as f64 / elapsed;
+    eprintln!(
+        "\r\x1b[Kdone: {} attempts in {} at {} attempts/sec",
+        total.to_formatted_string(&Locale::en),
+        format_duration(elapsed),
+        (rate as u64).to_formatted_string(&Locale::en)
+    );
+}
+
 // ─── helpers ────────────────────────────────────────────────────────────────
 
 /// Count how many of the four 8-byte pubkey segments are sign-extendable
@@ -1838,6 +2352,41 @@ extern "C" {
     pub fn gpu_doppler_query(ctx: *mut std::ffi::c_void) -> i32;
     pub fn gpu_doppler_read(ctx: *mut std::ffi::c_void, out: *mut u8);
     pub fn gpu_doppler_destroy(ctx: *mut std::ffi::c_void);
+}
+
+#[cfg(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal")))]
+extern "C" {
+    pub fn gpu_mldsa44_init(
+        id: i32,
+        patterns: *const u8,
+        patterns_len: u64,
+        case_insensitive: bool,
+        canonical_bump: i32,
+    ) -> *mut std::ffi::c_void;
+    pub fn gpu_mldsa44_launch(
+        ctx: *mut std::ffi::c_void,
+        seed: *const u8,
+    );
+    pub fn gpu_mldsa44_query(ctx: *mut std::ffi::c_void) -> i32;
+    pub fn gpu_mldsa44_read(ctx: *mut std::ffi::c_void, out: *mut u8);
+    pub fn gpu_mldsa44_destroy(ctx: *mut std::ffi::c_void);
+    pub fn gpu_mldsa44_set_active_mask(
+        ctx: *mut std::ffi::c_void,
+        mask: u64,
+    );
+
+    pub fn gpu_mldsa44_doppler_init(
+        id: i32,
+        required_segments: u32,
+        canonical_bump: i32,
+    ) -> *mut std::ffi::c_void;
+    pub fn gpu_mldsa44_doppler_launch(
+        ctx: *mut std::ffi::c_void,
+        seed: *const u8,
+    );
+    pub fn gpu_mldsa44_doppler_query(ctx: *mut std::ffi::c_void) -> i32;
+    pub fn gpu_mldsa44_doppler_read(ctx: *mut std::ffi::c_void, out: *mut u8);
+    pub fn gpu_mldsa44_doppler_destroy(ctx: *mut std::ffi::c_void);
 }
 
 #[cfg(feature = "gpu")]
