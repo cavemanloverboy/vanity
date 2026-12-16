@@ -1,4 +1,8 @@
 /target
 
+# Generated keypair/seed files
+*.json
+!.vscode/settings.json
+
 # macOS
 .DS_Store

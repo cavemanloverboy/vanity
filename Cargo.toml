@@ -8,6 +8,16 @@ authors = [
 ]
 license = "MIT OR Apache-2.0"
 description = "A *bLaZinGlY fAsT* tool for grinding vanity addresses on Solana"
+repository = "https://github.com/cavemanloverboy/vanity"
+include = [
+    "src/**",
+    "kernels/**",
+    "build.rs",
+    "Cargo.toml",
+    "Cargo.lock",
+    "README.md",
+    "LICENSE.md",
+]
 
 [features]
 # CUDA backend (requires nvcc on the build machine). Historical default GPU
