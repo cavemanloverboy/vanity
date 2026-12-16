@@ -124,6 +124,37 @@ impl MatchTargets {
         self.match_mask_active(bytes, u64::MAX)
     }
 
+    /// If every pattern enabled in `active` has `prefix_ranges`, fills `out`
+    /// with `(lo_u32, span_u32)` big-endian first-word bounds (`span = hi - lo`)
+    /// such that any matching 32-byte address MUST satisfy
+    /// `w0.wrapping_sub(lo_u32) <= span_u32` for at least one entry, and returns
+    /// `Some(count)`. Returns `None` if any active pattern lacks `prefix_ranges`
+    /// or if the total number of ranges exceeds `out.len()`.
+    #[inline]
+    pub fn fill_active_u32_filter(
+        &self,
+        active: u64,
+        out: &mut [(u32, u32)],
+    ) -> Option<usize> {
+        let mut n = 0usize;
+        for (pi, p) in self.patterns.iter().enumerate() {
+            if active & (1u64 << pi) == 0 {
+                continue;
+            }
+            let ranges = p.prefix_ranges.as_ref()?;
+            for (lo, hi) in ranges {
+                if n >= out.len() {
+                    return None;
+                }
+                let lo0 = u32::from_be_bytes([lo[0], lo[1], lo[2], lo[3]]);
+                let hi0 = u32::from_be_bytes([hi[0], hi[1], hi[2], hi[3]]);
+                out[n] = (lo0, hi0.wrapping_sub(lo0));
+                n += 1;
+            }
+        }
+        Some(n)
+    }
+
     /// Bit `i` is set when pattern `i` matches and that kind is in `active`.
     #[inline]
     pub fn match_mask_active(

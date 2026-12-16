@@ -270,8 +270,8 @@ Approximate single-device throughput (**non-canonical** is the default mode swee
 | --- | --- | --- | --- |
 | CUDA | RTX 4090 | ~4.45 B / ~2.23 B | ~25.7 M |
 | CPU (AVX2 + SHA-NI) | AMD EPYC 7532 (30 threads) | ~170 M / ~85 M | ~1.04 M |
-| CPU (AVX-512) | TODO | TODO | TODO |
-| CPU (SSE) | TODO | TODO | TODO |
+| CPU (AVX-512) | AMD EPYC 9275F (48 threads) | ~1.17 B / ~584 M | ~7.51 M |
+| CPU (SSE) | AMD EPYC 9275F (48 threads, SSE4.1 + SHA-NI) | ~269 M / ~135 M | ~1.35 M |
 | CPU (NEON + SHA-3/SHA-2) | Apple M4 Max (16 threads) | ~166 M / ~83 M | ~1.12 M |
 | Metal | Apple M4 Max (40 GPU cores) | ~454 M / ~227 M | ~2.87 M |
 | OpenCL | TODO | TODO | TODO |

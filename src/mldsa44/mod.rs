@@ -18,36 +18,109 @@ pub use params::{
 
 use crate::fast::MatchTargets;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CpuBackend {
+    Avx512,
+    Avx2,
+    Sse,
+    Neon,
+    Scalar,
+}
+
+fn auto_backend() -> CpuBackend {
+    if avx512::available() {
+        CpuBackend::Avx512
+    } else if avx2::available() {
+        CpuBackend::Avx2
+    } else if sse::available() {
+        CpuBackend::Sse
+    } else if neon::available() {
+        CpuBackend::Neon
+    } else {
+        CpuBackend::Scalar
+    }
+}
+
+/// Select the active CPU backend, honoring optional `VANITY_CPU_BACKEND` override
+/// (`avx512|avx2|sse|neon|scalar`) when the requested ISA is supported on this host.
+fn selected_backend() -> CpuBackend {
+    if let Ok(raw) = std::env::var("VANITY_CPU_BACKEND") {
+        let val = raw.trim().to_ascii_lowercase();
+        match val.as_str() {
+            "" | "auto" => return auto_backend(),
+            "avx512" | "avx-512" => {
+                if avx512::available() {
+                    return CpuBackend::Avx512;
+                }
+                eprintln!(
+                    "warning: VANITY_CPU_BACKEND={raw} requested, but AVX-512 is unavailable on this CPU; falling back to auto"
+                );
+            }
+            "avx2" => {
+                if avx2::available() {
+                    return CpuBackend::Avx2;
+                }
+                eprintln!(
+                    "warning: VANITY_CPU_BACKEND={raw} requested, but AVX2 is unavailable on this CPU; falling back to auto"
+                );
+            }
+            "sse" | "sse4" | "sse4.1" => {
+                if sse::available() {
+                    return CpuBackend::Sse;
+                }
+                eprintln!(
+                    "warning: VANITY_CPU_BACKEND={raw} requested, but SSE4.1/SSSE3 is unavailable on this CPU; falling back to auto"
+                );
+            }
+            "neon" => {
+                if neon::available() {
+                    return CpuBackend::Neon;
+                }
+                eprintln!(
+                    "warning: VANITY_CPU_BACKEND={raw} requested, but NEON is unavailable on this CPU; falling back to auto"
+                );
+            }
+            "scalar" => return CpuBackend::Scalar,
+            _ => {
+                eprintln!(
+                    "warning: unknown VANITY_CPU_BACKEND={raw} (expected avx512|avx2|sse|neon|scalar); falling back to auto"
+                );
+            }
+        }
+    }
+    auto_backend()
+}
+
 /// Human-readable name of the runtime-selected CPU backend.
 pub fn active_backend_name() -> &'static str {
-    if avx512::available() {
-        "avx512 (8-lane)"
-    } else if avx2::available() {
-        if avx2::has_sha_ni() {
-            "avx2 (4-lane + sha-ni)"
-        } else {
-            "avx2 (4-lane)"
+    match selected_backend() {
+        CpuBackend::Avx512 => "avx512 (8-lane)",
+        CpuBackend::Avx2 => {
+            if avx2::has_sha_ni() {
+                "avx2 (4-lane + sha-ni)"
+            } else {
+                "avx2 (4-lane)"
+            }
         }
-    } else if sse::available() {
-        if sse::has_sha_ni() {
-            "sse4.1 (2-lane + sha-ni)"
-        } else {
-            "sse4.1 (2-lane)"
+        CpuBackend::Sse => {
+            if sse::has_sha_ni() {
+                "sse4.1 (2-lane + sha-ni)"
+            } else {
+                "sse4.1 (2-lane)"
+            }
         }
-    } else if neon::available() {
-        match (neon::has_sha3(), neon::has_sha2()) {
+        CpuBackend::Neon => match (neon::has_sha3(), neon::has_sha2()) {
             (true, true) => "neon (2-lane + sha3 + sha2)",
             (true, false) => "neon (2-lane + sha3)",
             (false, true) => "neon (2-lane + sha2)",
             (false, false) => "neon (2-lane)",
-        }
-    } else {
-        "scalar"
+        },
+        CpuBackend::Scalar => "scalar",
     }
 }
 
 /// Grind vanity ML-DSA-44 addresses on a single CPU worker thread using the
-/// fastest available SIMD backend.
+/// fastest available SIMD backend (or the `VANITY_CPU_BACKEND` override).
 ///
 /// Calls `on_match(seed, bump, addr, matched_kind_mask)` whenever a valid
 /// off-curve address matches `targets` under `mode`. Stops when `should_stop()`
@@ -66,10 +139,61 @@ pub fn grind_vanity_worker<FActive, FStop, FAttempts, FMatch>(
     FAttempts: Fn(u64),
     FMatch: FnMut(&[u8; 32], u8, &[u8; 32], u64),
 {
-    if avx512::available() {
-        // SAFETY: guarded by `avx512::available()`.
-        unsafe {
-            avx512::grind_vanity_worker(
+    match selected_backend() {
+        CpuBackend::Avx512 => {
+            // SAFETY: `selected_backend()` checks `avx512::available()`.
+            unsafe {
+                avx512::grind_vanity_worker(
+                    targets,
+                    mode,
+                    active_mask,
+                    should_stop,
+                    add_attempts,
+                    on_match,
+                );
+            }
+        }
+        CpuBackend::Avx2 => {
+            // SAFETY: `selected_backend()` checks `avx2::available()`.
+            unsafe {
+                avx2::grind_vanity_worker(
+                    targets,
+                    mode,
+                    active_mask,
+                    should_stop,
+                    add_attempts,
+                    on_match,
+                );
+            }
+        }
+        CpuBackend::Sse => {
+            // SAFETY: `selected_backend()` checks `sse::available()`.
+            unsafe {
+                sse::grind_vanity_worker(
+                    targets,
+                    mode,
+                    active_mask,
+                    should_stop,
+                    add_attempts,
+                    on_match,
+                );
+            }
+        }
+        CpuBackend::Neon => {
+            // SAFETY: `selected_backend()` checks `neon::available()`.
+            unsafe {
+                neon::grind_vanity_worker(
+                    targets,
+                    mode,
+                    active_mask,
+                    should_stop,
+                    add_attempts,
+                    on_match,
+                );
+            }
+        }
+        CpuBackend::Scalar => {
+            scalar::grind_vanity_worker(
                 targets,
                 mode,
                 active_mask,
@@ -78,56 +202,11 @@ pub fn grind_vanity_worker<FActive, FStop, FAttempts, FMatch>(
                 on_match,
             );
         }
-    } else if avx2::available() {
-        // SAFETY: guarded by `avx2::available()`.
-        unsafe {
-            avx2::grind_vanity_worker(
-                targets,
-                mode,
-                active_mask,
-                should_stop,
-                add_attempts,
-                on_match,
-            );
-        }
-    } else if sse::available() {
-        // SAFETY: guarded by `sse::available()`.
-        unsafe {
-            sse::grind_vanity_worker(
-                targets,
-                mode,
-                active_mask,
-                should_stop,
-                add_attempts,
-                on_match,
-            );
-        }
-    } else if neon::available() {
-        // SAFETY: guarded by `neon::available()`.
-        unsafe {
-            neon::grind_vanity_worker(
-                targets,
-                mode,
-                active_mask,
-                should_stop,
-                add_attempts,
-                on_match,
-            );
-        }
-    } else {
-        scalar::grind_vanity_worker(
-            targets,
-            mode,
-            active_mask,
-            should_stop,
-            add_attempts,
-            on_match,
-        );
     }
 }
 
 /// Grind Doppler ML-DSA-44 addresses on a single CPU worker thread using the
-/// fastest available SIMD backend.
+/// fastest available SIMD backend (or the `VANITY_CPU_BACKEND` override).
 pub fn grind_doppler_worker<FStop, FAttempts, FMatch>(
     segments: u32,
     mode: BumpMode,
@@ -139,10 +218,57 @@ pub fn grind_doppler_worker<FStop, FAttempts, FMatch>(
     FAttempts: Fn(u64),
     FMatch: FnMut(&[u8; 32], u8, &[u8; 32]),
 {
-    if avx512::available() {
-        // SAFETY: guarded by `avx512::available()`.
-        unsafe {
-            avx512::grind_doppler_worker(
+    match selected_backend() {
+        CpuBackend::Avx512 => {
+            // SAFETY: `selected_backend()` checks `avx512::available()`.
+            unsafe {
+                avx512::grind_doppler_worker(
+                    segments,
+                    mode,
+                    should_stop,
+                    add_attempts,
+                    on_match,
+                );
+            }
+        }
+        CpuBackend::Avx2 => {
+            // SAFETY: `selected_backend()` checks `avx2::available()`.
+            unsafe {
+                avx2::grind_doppler_worker(
+                    segments,
+                    mode,
+                    should_stop,
+                    add_attempts,
+                    on_match,
+                );
+            }
+        }
+        CpuBackend::Sse => {
+            // SAFETY: `selected_backend()` checks `sse::available()`.
+            unsafe {
+                sse::grind_doppler_worker(
+                    segments,
+                    mode,
+                    should_stop,
+                    add_attempts,
+                    on_match,
+                );
+            }
+        }
+        CpuBackend::Neon => {
+            // SAFETY: `selected_backend()` checks `neon::available()`.
+            unsafe {
+                neon::grind_doppler_worker(
+                    segments,
+                    mode,
+                    should_stop,
+                    add_attempts,
+                    on_match,
+                );
+            }
+        }
+        CpuBackend::Scalar => {
+            scalar::grind_doppler_worker(
                 segments,
                 mode,
                 should_stop,
@@ -150,47 +276,6 @@ pub fn grind_doppler_worker<FStop, FAttempts, FMatch>(
                 on_match,
             );
         }
-    } else if avx2::available() {
-        // SAFETY: guarded by `avx2::available()`.
-        unsafe {
-            avx2::grind_doppler_worker(
-                segments,
-                mode,
-                should_stop,
-                add_attempts,
-                on_match,
-            );
-        }
-    } else if sse::available() {
-        // SAFETY: guarded by `sse::available()`.
-        unsafe {
-            sse::grind_doppler_worker(
-                segments,
-                mode,
-                should_stop,
-                add_attempts,
-                on_match,
-            );
-        }
-    } else if neon::available() {
-        // SAFETY: guarded by `neon::available()`.
-        unsafe {
-            neon::grind_doppler_worker(
-                segments,
-                mode,
-                should_stop,
-                add_attempts,
-                on_match,
-            );
-        }
-    } else {
-        scalar::grind_doppler_worker(
-            segments,
-            mode,
-            should_stop,
-            add_attempts,
-            on_match,
-        );
     }
 }
 

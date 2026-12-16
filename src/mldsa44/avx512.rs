@@ -39,6 +39,20 @@ pub fn available() -> bool {
         is_x86_feature_detected!("avx512f")
             && is_x86_feature_detected!("avx512bw")
             && is_x86_feature_detected!("avx512vl")
+            && is_x86_feature_detected!("popcnt")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+pub fn has_sha_ni() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        is_x86_feature_detected!("sha")
+            && is_x86_feature_detected!("ssse3")
+            && is_x86_feature_detected!("sse4.1")
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -55,6 +69,34 @@ struct Aligned16([i32; 16]);
 #[cfg(target_arch = "x86_64")]
 #[repr(C, align(64))]
 struct Aligned64Bytes([u8; 64]);
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+const fn mont_mul_const(a: i32, b: i32) -> i32 {
+    let prod = (a as i64) * (b as i64);
+    let t = (prod as i32).wrapping_mul(QINV) as i64;
+    ((prod - t * (Q as i64)) >> 32) as i32
+}
+
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(16))]
+struct ShaK4([[u32; 4]; 16]);
+
+#[cfg(target_arch = "x86_64")]
+static SHA256_K4: ShaK4 = {
+    let mut out = [[0u32; 4]; 16];
+    let mut i = 0;
+    while i < 16 {
+        out[i] = [
+            SHA256_K[4 * i],
+            SHA256_K[4 * i + 1],
+            SHA256_K[4 * i + 2],
+            SHA256_K[4 * i + 3],
+        ];
+        i += 1;
+    }
+    ShaK4(out)
+};
 
 #[cfg(target_arch = "x86_64")]
 const fn build_zetas_qinv() -> [i32; 256] {
@@ -594,16 +636,6 @@ unsafe fn mont_mul_16_qinv(
     _mm512_mask_blend_epi32(0xAAAA, _mm512_srli_epi64(r_even, 32), r_odd)
 }
 
-/// 16-wide signed centered reduction `a - ((a + 2^22) >> 23) * Q`.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f")]
-#[inline]
-unsafe fn reduce32_16(a: __m512i, q: __m512i) -> __m512i {
-    let c22 = _mm512_set1_epi32(1 << 22);
-    let t = _mm512_srai_epi32(_mm512_add_epi32(a, c22), 23);
-    _mm512_sub_epi32(a, _mm512_mullo_epi32(t, q))
-}
-
 /// FIPS 204 Algorithm 41: forward NTT (Cooley-Tukey) completely register-resident
 /// in 16 ZMM registers (`v0..v15`) with zero stack spills.
 #[cfg(target_arch = "x86_64")]
@@ -894,18 +926,19 @@ pub unsafe fn intt_avx512_scaled(poly: &mut [i32; N], scale: i32) {
 
     // Layer 7 (len = 128): k = 1, fused with final scaling by `scale` and direct store
     {
-        let z = _mm512_set1_epi32(ZETAS[1]);
-        let zq = _mm512_set1_epi32(ZETAS_QINV[1]);
+        let fz1_s = mont_mul_const(ZETAS[1], scale);
         let f = _mm512_set1_epi32(scale);
         let fq = _mm512_set1_epi32(scale.wrapping_mul(QINV));
+        let fz1 = _mm512_set1_epi32(fz1_s);
+        let fz1q = _mm512_set1_epi32(fz1_s.wrapping_mul(QINV));
 
         macro_rules! final_pair {
             ($a:ident, $b:ident, $j:expr) => {{
                 let t = $a;
                 let s = _mm512_add_epi32(t, $b);
-                let d = mont_mul_16_bcast_qinv(_mm512_sub_epi32($b, t), z, zq, q);
+                let d = _mm512_sub_epi32($b, t);
                 _mm512_storeu_si512(ptr.add($j), mont_mul_16_bcast_qinv(s, f, fq, q));
-                _mm512_storeu_si512(ptr.add($j + 8), mont_mul_16_bcast_qinv(d, f, fq, q));
+                _mm512_storeu_si512(ptr.add($j + 8), mont_mul_16_bcast_qinv(d, fz1, fz1q, q));
             }};
         }
 
@@ -922,57 +955,149 @@ pub unsafe fn intt_avx512_scaled(poly: &mut [i32; N], scale: i32) {
 
 /// Inverse NTT from pointwise-product domain (`scale = F_INTT_FROM_PW = 41978`).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
 #[inline]
 pub unsafe fn intt_avx512(poly: &mut [i32; N]) {
     intt_avx512_scaled(poly, F_INTT_FROM_PW);
 }
 
-/// Vectorized pointwise 4-way dot product `out = reduce32(sum_{s=0..4} a_row[s] * s1_hat[s])`
-/// using precomputed `s1_hat_qinv[s] = s1_hat[s] * QINV`.
+/// Vectorized fused 4-term 64-bit pointwise MAC:
+/// `out = reduce32(mont_red(sum_{s=0..4} a_row[s] * s1_hat[s]))`.
+/// Accumulates all four 64-bit products before a single Montgomery reduction!
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
 #[inline]
 unsafe fn pointwise_mac4_reduce(
     a_row: &[[i32; N + 16]; L],
-    s1_hat: &[[i32; N]; L],
-    s1_hat_qinv: &[[i32; N]; L],
+    s1_hat: &[[i32; N + 16]; L],
     out: &mut [i32; N],
 ) {
     let q = _mm512_set1_epi32(Q);
+    let qinv = _mm512_set1_epi32(QINV);
+    let c22 = _mm512_set1_epi32(1 << 22);
     let out_ptr = out.as_mut_ptr() as *mut __m512i;
 
     for r in 0..16 {
         let off = r * 16;
-        let mut acc = mont_mul_16_qinv(
-            _mm512_loadu_si512(a_row[0].as_ptr().add(off) as *const __m512i),
-            _mm512_loadu_si512(s1_hat[0].as_ptr().add(off) as *const __m512i),
-            _mm512_loadu_si512(s1_hat_qinv[0].as_ptr().add(off) as *const __m512i),
-            q,
+        let a0 = _mm512_loadu_si512(a_row[0].as_ptr().add(off) as *const __m512i);
+        let s0 = _mm512_loadu_si512(s1_hat[0].as_ptr().add(off) as *const __m512i);
+        let mut acc_ev = _mm512_mul_epi32(a0, s0);
+        let mut acc_od = _mm512_mul_epi32(_mm512_srli_epi64(a0, 32), _mm512_srli_epi64(s0, 32));
+
+        let a1 = _mm512_loadu_si512(a_row[1].as_ptr().add(off) as *const __m512i);
+        let s1 = _mm512_loadu_si512(s1_hat[1].as_ptr().add(off) as *const __m512i);
+        acc_ev = _mm512_add_epi64(acc_ev, _mm512_mul_epi32(a1, s1));
+        acc_od = _mm512_add_epi64(
+            acc_od,
+            _mm512_mul_epi32(_mm512_srli_epi64(a1, 32), _mm512_srli_epi64(s1, 32)),
         );
-        for s in 1..L {
-            let p = mont_mul_16_qinv(
-                _mm512_loadu_si512(a_row[s].as_ptr().add(off) as *const __m512i),
-                _mm512_loadu_si512(s1_hat[s].as_ptr().add(off) as *const __m512i),
-                _mm512_loadu_si512(s1_hat_qinv[s].as_ptr().add(off) as *const __m512i),
-                q,
-            );
-            acc = _mm512_add_epi32(acc, p);
-        }
-        _mm512_storeu_si512(out_ptr.add(r), reduce32_16(acc, q));
+
+        let a2 = _mm512_loadu_si512(a_row[2].as_ptr().add(off) as *const __m512i);
+        let s2 = _mm512_loadu_si512(s1_hat[2].as_ptr().add(off) as *const __m512i);
+        acc_ev = _mm512_add_epi64(acc_ev, _mm512_mul_epi32(a2, s2));
+        acc_od = _mm512_add_epi64(
+            acc_od,
+            _mm512_mul_epi32(_mm512_srli_epi64(a2, 32), _mm512_srli_epi64(s2, 32)),
+        );
+
+        let a3 = _mm512_loadu_si512(a_row[3].as_ptr().add(off) as *const __m512i);
+        let s3 = _mm512_loadu_si512(s1_hat[3].as_ptr().add(off) as *const __m512i);
+        acc_ev = _mm512_add_epi64(acc_ev, _mm512_mul_epi32(a3, s3));
+        acc_od = _mm512_add_epi64(
+            acc_od,
+            _mm512_mul_epi32(_mm512_srli_epi64(a3, 32), _mm512_srli_epi64(s3, 32)),
+        );
+
+        let t_ev = _mm512_mul_epi32(acc_ev, qinv);
+        let t_od = _mm512_mul_epi32(acc_od, qinv);
+        let r_ev = _mm512_srli_epi64(_mm512_sub_epi64(acc_ev, _mm512_mul_epi32(t_ev, q)), 32);
+        let r_od = _mm512_sub_epi64(acc_od, _mm512_mul_epi32(t_od, q));
+        let res = _mm512_mask_blend_epi32(0xAAAA, r_ev, r_od);
+
+        let k = _mm512_srai_epi32(_mm512_add_epi32(res, c22), 23);
+        let red = _mm512_sub_epi32(res, _mm512_mullo_epi32(k, q));
+        _mm512_storeu_si512(out_ptr.add(r), red);
     }
 }
 
 // ─── 3. Vectorized Rejection Sampling (`VPCOMPRESSD`) & Power2Round Pack ────
 
-/// Vectorized `RejNTTPoly` (FIPS 204 Algorithm 30) over one 168-byte SHAKE128 block.
-///
-/// `block_bytes` MUST be at least 208 bytes long (168 valid bytes + 40 bytes readable padding).
-/// `out` MUST have 16 extra padding elements (`N + 16 = 272`) for unclipped `VPCOMPRESSD`.
+/// In-register AVX-512 8×8 `u64` transpose: writes 64 bytes (8 `u64` words) for
+/// each of 8 Keccak lanes into `dst[lane][byte_off..byte_off+64]`.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
 #[inline]
-unsafe fn rej_uniform_avx512(
+unsafe fn transpose_8x8_u64_store(
+    w0: __m512i,
+    w1: __m512i,
+    w2: __m512i,
+    w3: __m512i,
+    w4: __m512i,
+    w5: __m512i,
+    w6: __m512i,
+    w7: __m512i,
+    ptrs: [*mut u8; 8],
+    byte_off: usize,
+) {
+    let t0 = _mm512_unpacklo_epi64(w0, w1);
+    let t1 = _mm512_unpackhi_epi64(w0, w1);
+    let t2 = _mm512_unpacklo_epi64(w2, w3);
+    let t3 = _mm512_unpackhi_epi64(w2, w3);
+    let t4 = _mm512_unpacklo_epi64(w4, w5);
+    let t5 = _mm512_unpackhi_epi64(w4, w5);
+    let t6 = _mm512_unpacklo_epi64(w6, w7);
+    let t7 = _mm512_unpackhi_epi64(w6, w7);
+
+    let u0 = _mm512_shuffle_i64x2::<0x44>(t0, t2);
+    let u1 = _mm512_shuffle_i64x2::<0xEE>(t0, t2);
+    let u2 = _mm512_shuffle_i64x2::<0x44>(t1, t3);
+    let u3 = _mm512_shuffle_i64x2::<0xEE>(t1, t3);
+    let u4 = _mm512_shuffle_i64x2::<0x44>(t4, t6);
+    let u5 = _mm512_shuffle_i64x2::<0xEE>(t4, t6);
+    let u6 = _mm512_shuffle_i64x2::<0x44>(t5, t7);
+    let u7 = _mm512_shuffle_i64x2::<0xEE>(t5, t7);
+
+    _mm512_storeu_si512(
+        ptrs[0].add(byte_off) as *mut __m512i,
+        _mm512_shuffle_i64x2::<0x88>(u0, u4),
+    );
+    _mm512_storeu_si512(
+        ptrs[2].add(byte_off) as *mut __m512i,
+        _mm512_shuffle_i64x2::<0xDD>(u0, u4),
+    );
+    _mm512_storeu_si512(
+        ptrs[4].add(byte_off) as *mut __m512i,
+        _mm512_shuffle_i64x2::<0x88>(u1, u5),
+    );
+    _mm512_storeu_si512(
+        ptrs[6].add(byte_off) as *mut __m512i,
+        _mm512_shuffle_i64x2::<0xDD>(u1, u5),
+    );
+    _mm512_storeu_si512(
+        ptrs[1].add(byte_off) as *mut __m512i,
+        _mm512_shuffle_i64x2::<0x88>(u2, u6),
+    );
+    _mm512_storeu_si512(
+        ptrs[3].add(byte_off) as *mut __m512i,
+        _mm512_shuffle_i64x2::<0xDD>(u2, u6),
+    );
+    _mm512_storeu_si512(
+        ptrs[5].add(byte_off) as *mut __m512i,
+        _mm512_shuffle_i64x2::<0x88>(u3, u7),
+    );
+    _mm512_storeu_si512(
+        ptrs[7].add(byte_off) as *mut __m512i,
+        _mm512_shuffle_i64x2::<0xDD>(u3, u7),
+    );
+}
+
+/// Vectorized `RejNTTPoly` (FIPS 204 Algorithm 30) over a full 168-byte SHAKE128 block
+/// during squeezes 1..4 (`*cnt <= 200`, guaranteed `< N` throughout).
+/// Uses register-destination `VPCOMPRESSD` + `VMOVDQU32` (avoids slow Zen 5 mem-dest `VPCOMPRESSD`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
+#[inline]
+unsafe fn rej_uniform_full_block_avx512(
     block_bytes: *const u8,
     out: &mut [i32; N + 16],
     cnt: &mut usize,
@@ -987,40 +1112,118 @@ unsafe fn rej_uniform_avx512(
 
     // 3 full chunks of 48 bytes (16 × 24-bit candidates each)
     for chunk in 0..3 {
-        if c >= N {
-            break;
-        }
         let raw = _mm512_loadu_si512(block_bytes.add(chunk * 48) as *const __m512i);
         let grouped = _mm512_permutexvar_epi32(idx_dwords, raw);
         let vals = _mm512_and_si512(_mm512_shuffle_epi8(grouped, shuf_bytes), mask23);
         let m = _mm512_cmplt_epu32_mask(vals, q_vec);
-        _mm512_mask_compressstoreu_epi32(dst.add(c), m, vals);
+        let packed = _mm512_maskz_compress_epi32(m, vals);
+        _mm512_storeu_si512(dst.add(c) as *mut __m512i, packed);
         c += m.count_ones() as usize;
     }
 
     // 4th chunk: remaining 24 bytes (8 × 24-bit candidates at offset 144)
+    let raw = _mm512_loadu_si512(block_bytes.add(144) as *const __m512i);
+    let grouped = _mm512_permutexvar_epi32(idx_dwords, raw);
+    let vals = _mm512_and_si512(_mm512_shuffle_epi8(grouped, shuf_bytes), mask23);
+    let m = _mm512_cmplt_epu32_mask(vals, q_vec) & 0x00FF;
+    let packed = _mm512_maskz_compress_epi32(m, vals);
+    _mm512_storeu_si512(dst.add(c) as *mut __m512i, packed);
+    c += m.count_ones() as usize;
+
+    *cnt = c;
+}
+
+/// Vectorized `RejNTTPoly` over the first 126 bytes (42 candidates) of squeeze 5.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
+#[inline]
+unsafe fn rej_uniform_first126_avx512(
+    block_bytes: *const u8,
+    out: &mut [i32; N + 16],
+    cnt: &mut usize,
+) {
+    let idx_dwords = _mm512_load_si512(REJ_UNIFORM_DWORD_IDX.0.as_ptr() as *const __m512i);
+    let shuf_bytes = _mm512_load_si512(REJ_UNIFORM_BYTE_SHUF.0.as_ptr() as *const __m512i);
+    let mask23 = _mm512_set1_epi32(0x7F_FFFF);
+    let q_vec = _mm512_set1_epi32(Q);
+
+    let mut c = *cnt;
+    let dst = out.as_mut_ptr();
+
+    // Chunk 0 (bytes 0..48, 16 candidates)
+    let raw = _mm512_loadu_si512(block_bytes as *const __m512i);
+    let grouped = _mm512_permutexvar_epi32(idx_dwords, raw);
+    let vals = _mm512_and_si512(_mm512_shuffle_epi8(grouped, shuf_bytes), mask23);
+    let m = _mm512_cmplt_epu32_mask(vals, q_vec);
+    let packed = _mm512_maskz_compress_epi32(m, vals);
+    _mm512_storeu_si512(dst.add(c) as *mut __m512i, packed);
+    c += m.count_ones() as usize;
+
+    // Chunk 1 (bytes 48..96, 16 candidates)
     if c < N {
-        let raw = _mm512_loadu_si512(block_bytes.add(144) as *const __m512i);
+        let raw = _mm512_loadu_si512(block_bytes.add(48) as *const __m512i);
         let grouped = _mm512_permutexvar_epi32(idx_dwords, raw);
         let vals = _mm512_and_si512(_mm512_shuffle_epi8(grouped, shuf_bytes), mask23);
-        let m = _mm512_cmplt_epu32_mask(vals, q_vec) & 0x00FF;
-        _mm512_mask_compressstoreu_epi32(dst.add(c), m, vals);
+        let m = _mm512_cmplt_epu32_mask(vals, q_vec);
+        let packed = _mm512_maskz_compress_epi32(m, vals);
+        _mm512_storeu_si512(dst.add(c) as *mut __m512i, packed);
+        c += m.count_ones() as usize;
+    }
+
+    // Chunk 2 (bytes 96..126, 10 candidates)
+    if c < N {
+        let raw = _mm512_loadu_si512(block_bytes.add(96) as *const __m512i);
+        let grouped = _mm512_permutexvar_epi32(idx_dwords, raw);
+        let vals = _mm512_and_si512(_mm512_shuffle_epi8(grouped, shuf_bytes), mask23);
+        let m = _mm512_cmplt_epu32_mask(vals, q_vec) & 0x03FF;
+        let packed = _mm512_maskz_compress_epi32(m, vals);
+        _mm512_storeu_si512(dst.add(c) as *mut __m512i, packed);
         c += m.count_ones() as usize;
     }
 
     *cnt = c;
 }
 
-/// Vectorized `RejBoundedPoly` (`eta = 2`) over 17 `u64` words (136-byte SHAKE256 rate).
-/// Uses `VPERMD` LUT + `VPCOMPRESSD` (zero branch mispredictions).
+/// Rare tail `RejNTTPoly` for bytes `126..168` (14 candidates) of squeeze 5 or squeeze 6+.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
 #[inline]
-unsafe fn rej_eta2_avx512(
-    lane_words: &[[u64; 8]; 17],
-    lane: usize,
+unsafe fn rej_uniform_tail14_avx512(
+    block_bytes: *const u8,
     out: &mut [i32; N + 16],
     cnt: &mut usize,
+) {
+    let mut c = *cnt;
+    if c >= N {
+        return;
+    }
+    let idx_dwords = _mm512_load_si512(REJ_UNIFORM_DWORD_IDX.0.as_ptr() as *const __m512i);
+    let shuf_bytes = _mm512_load_si512(REJ_UNIFORM_BYTE_SHUF.0.as_ptr() as *const __m512i);
+    let mask23 = _mm512_set1_epi32(0x7F_FFFF);
+    let q_vec = _mm512_set1_epi32(Q);
+
+    let raw = _mm512_loadu_si512(block_bytes.add(126) as *const __m512i);
+    let grouped = _mm512_permutexvar_epi32(idx_dwords, raw);
+    let vals = _mm512_and_si512(_mm512_shuffle_epi8(grouped, shuf_bytes), mask23);
+    let m = _mm512_cmplt_epu32_mask(vals, q_vec) & 0x3FFF;
+    let packed = _mm512_maskz_compress_epi32(m, vals);
+    _mm512_storeu_si512(out.as_mut_ptr().add(c) as *mut __m512i, packed);
+    c += m.count_ones() as usize;
+    *cnt = c;
+}
+
+/// Vectorized `RejBoundedPoly` (`eta = 2`) over `n_words` contiguous `u64` words.
+/// Uses `VPERMD` LUT + register `VPCOMPRESSD` + `VMOVDQU32` (zero branch mispredictions,
+/// zero mem-dest `VPCOMPRESSD` stalls).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
+#[inline]
+unsafe fn rej_eta2_words_avx512(
+    src: *const u8,
+    n_words: usize,
+    out: &mut [i32; N + 16],
+    cnt: &mut usize,
+    check_early: bool,
 ) {
     let m0f = _mm_set1_epi8(0x0F);
     let v15 = _mm512_set1_epi32(15);
@@ -1029,18 +1232,19 @@ unsafe fn rej_eta2_avx512(
     let mut c = *cnt;
     let dst = out.as_mut_ptr();
 
-    for w in 0..17 {
-        if c >= N {
+    for w in 0..n_words {
+        if check_early && c >= N {
             break;
         }
-        let v = _mm_cvtsi64_si128(lane_words[w][lane] as i64);
+        let v = _mm_loadl_epi64(src.add(w * 8) as *const __m128i);
         let lo = _mm_and_si128(v, m0f);
         let hi = _mm_and_si128(_mm_srli_epi16(v, 4), m0f);
         let nib16 = _mm_unpacklo_epi8(lo, hi);
         let nib = _mm512_cvtepu8_epi32(nib16);
         let m = _mm512_cmplt_epu32_mask(nib, v15);
         let vals = _mm512_permutexvar_epi32(nib, lut);
-        _mm512_mask_compressstoreu_epi32(dst.add(c), m, vals);
+        let packed = _mm512_maskz_compress_epi32(m, vals);
+        _mm512_storeu_si512(dst.add(c) as *mut __m512i, packed);
         c += m.count_ones() as usize;
     }
 
@@ -1050,7 +1254,7 @@ unsafe fn rej_eta2_avx512(
 /// Compute `t1 = Power2Round_hi(caddq(t + s2))` in AVX-512 and pack 256 × 10-bit
 /// coefficients into 320 bytes (`SimpleBitPack(t1, 10)`).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
 #[inline]
 unsafe fn add_s2_round_pack_t1_avx512(
     t: &[i32; N],
@@ -1073,7 +1277,6 @@ unsafe fn add_s2_round_pack_t1_avx512(
         let t1_16 = _mm512_cvtepi32_epi16(t1);
         _mm256_storeu_si256(tmp.as_mut_ptr() as *mut __m256i, t1_16);
 
-        // Pack 4 groups of 4 × 10-bit values into 20 bytes
         let out_base = blk * 20;
         for g in 0..4 {
             let c0 = tmp[4 * g] as u32;
@@ -1093,9 +1296,9 @@ unsafe fn add_s2_round_pack_t1_avx512(
 // ─── 4. 8-Lane ML-DSA-44 Public Key Generation ──────────────────────────────
 
 /// Expand all 8 secret polynomials (`s1[0..4]` in indices `0..4`, `s2[0..4]` in `4..8`)
-/// for one key simultaneously using 8-lane Keccak-f[1600].
+/// for one key simultaneously using 8-lane Keccak-f[1600] + in-register 8×8 transpose.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
 #[inline]
 unsafe fn expand_s_x8(rho_prime: &[u64; 8], polys: &mut [[i32; N + 16]; 8]) {
     let mut st = [_mm512_setzero_si512(); 25];
@@ -1116,32 +1319,103 @@ unsafe fn expand_s_x8(rho_prime: &[u64; 8], polys: &mut [[i32; N + 16]; 8]) {
     st[16] = _mm512_set1_epi64(0x8000_0000_0000_0000u64 as i64);
 
     let mut counts = [0usize; 8];
-    let mut raw = [[0u64; 8]; 17];
+    let mut bufs = [[0u8; 192]; 8];
+    let ptrs = [
+        bufs[0].as_mut_ptr(),
+        bufs[1].as_mut_ptr(),
+        bufs[2].as_mut_ptr(),
+        bufs[3].as_mut_ptr(),
+        bufs[4].as_mut_ptr(),
+        bufs[5].as_mut_ptr(),
+        bufs[6].as_mut_ptr(),
+        bufs[7].as_mut_ptr(),
+    ];
 
+    // Squeeze 1: full 136 bytes (17 u64s). First 16 words (256 nibbles) never exceed N=256.
+    keccak_f1600_x8(&mut st);
+    transpose_8x8_u64_store(
+        st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], ptrs, 0,
+    );
+    transpose_8x8_u64_store(
+        st[8], st[9], st[10], st[11], st[12], st[13], st[14], st[15], ptrs, 64,
+    );
+    let mut w16 = [0u64; 8];
+    _mm512_storeu_si512(w16.as_mut_ptr() as *mut __m512i, st[16]);
+    for lane in 0..8 {
+        *(ptrs[lane].add(128) as *mut u64) = w16[lane];
+    }
+
+    let mut all_done = true;
+    for lane in 0..8 {
+        rej_eta2_words_avx512(ptrs[lane], 16, &mut polys[lane], &mut counts[lane], false);
+        if counts[lane] < N {
+            rej_eta2_words_avx512(
+                ptrs[lane].add(128),
+                1,
+                &mut polys[lane],
+                &mut counts[lane],
+                false,
+            );
+            if counts[lane] < N {
+                all_done = false;
+            }
+        }
+    }
+    if all_done {
+        return;
+    }
+
+    // Squeeze 2+: fast path transposes only first 64 bytes (128 nibbles, >99.999999% sufficient).
     loop {
         keccak_f1600_x8(&mut st);
-        for w in 0..17 {
-            _mm512_storeu_si512(raw[w].as_mut_ptr() as *mut __m512i, st[w]);
-        }
-        let mut all_done = true;
+        transpose_8x8_u64_store(
+            st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], ptrs, 0,
+        );
+        let mut done = true;
         for lane in 0..8 {
             if counts[lane] < N {
-                rej_eta2_avx512(&raw, lane, &mut polys[lane], &mut counts[lane]);
+                rej_eta2_words_avx512(ptrs[lane], 8, &mut polys[lane], &mut counts[lane], true);
                 if counts[lane] < N {
-                    all_done = false;
+                    done = false;
                 }
             }
         }
-        if all_done {
-            break;
+        if done {
+            return;
+        }
+        // Rare fallback: remaining 72 bytes of this squeeze
+        transpose_8x8_u64_store(
+            st[8], st[9], st[10], st[11], st[12], st[13], st[14], st[15], ptrs, 64,
+        );
+        _mm512_storeu_si512(w16.as_mut_ptr() as *mut __m512i, st[16]);
+        for lane in 0..8 {
+            *(ptrs[lane].add(128) as *mut u64) = w16[lane];
+        }
+        let mut done2 = true;
+        for lane in 0..8 {
+            if counts[lane] < N {
+                rej_eta2_words_avx512(
+                    ptrs[lane].add(64),
+                    9,
+                    &mut polys[lane],
+                    &mut counts[lane],
+                    true,
+                );
+                if counts[lane] < N {
+                    done2 = false;
+                }
+            }
+        }
+        if done2 {
+            return;
         }
     }
 }
 
 /// Expand 2 rows (8 entries) of `A_hat` starting at `row_base` (`0` or `2`)
-/// simultaneously using 8-lane Keccak-f[1600] + `VPCOMPRESSD` rejection sampling.
+/// simultaneously using 8-lane Keccak-f[1600] + in-register 8×8 transpose + register `VPCOMPRESSD`.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
 #[inline]
 unsafe fn expand_a_2rows_x8(
     rho: &[u64; 4],
@@ -1167,41 +1441,105 @@ unsafe fn expand_a_2rows_x8(
     st[4] = _mm512_loadu_si512(lane4.as_ptr() as *const __m512i);
     st[20] = _mm512_set1_epi64(0x8000_0000_0000_0000u64 as i64);
 
+    let zero = _mm512_setzero_si512();
     let mut counts = [0usize; 8];
-    let mut raw = [[0u64; 8]; 21];
-    // 26 u64s = 208 bytes so 64-byte load at offset 144 is always in-bounds.
-    let mut lane_blk = [0u64; 26];
+    // 208 bytes per lane: 3 × 64-byte transposes = 192 bytes, plus 16 bytes readable tail.
+    let mut bufs = [[0u8; 208]; 8];
+    let ptrs = [
+        bufs[0].as_mut_ptr(),
+        bufs[1].as_mut_ptr(),
+        bufs[2].as_mut_ptr(),
+        bufs[3].as_mut_ptr(),
+        bufs[4].as_mut_ptr(),
+        bufs[5].as_mut_ptr(),
+        bufs[6].as_mut_ptr(),
+        bufs[7].as_mut_ptr(),
+    ];
 
+    // Squeezes 1..4: max 4 × 56 = 224 coeffs, so all 8 lanes always consume all 168 bytes.
+    for _ in 0..4usize {
+        keccak_f1600_x8(&mut st);
+        transpose_8x8_u64_store(
+            st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], ptrs, 0,
+        );
+        transpose_8x8_u64_store(
+            st[8], st[9], st[10], st[11], st[12], st[13], st[14], st[15], ptrs, 64,
+        );
+        transpose_8x8_u64_store(
+            st[16], st[17], st[18], st[19], st[20], zero, zero, zero, ptrs, 128,
+        );
+        for lane in 0..8 {
+            rej_uniform_full_block_avx512(ptrs[lane], &mut a_polys[lane], &mut counts[lane]);
+        }
+    }
+
+    // Squeeze 5: transpose only first 128 bytes (42 candidates >= 32 needed, >99.999% sufficient).
+    keccak_f1600_x8(&mut st);
+    transpose_8x8_u64_store(
+        st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], ptrs, 0,
+    );
+    transpose_8x8_u64_store(
+        st[8], st[9], st[10], st[11], st[12], st[13], st[14], st[15], ptrs, 64,
+    );
+    let mut all_done = true;
+    for lane in 0..8 {
+        rej_uniform_first126_avx512(ptrs[lane], &mut a_polys[lane], &mut counts[lane]);
+        if counts[lane] < N {
+            all_done = false;
+        }
+    }
+    if all_done {
+        return;
+    }
+
+    // Rare fallback: remaining 42 bytes of squeeze 5
+    transpose_8x8_u64_store(
+        st[16], st[17], st[18], st[19], st[20], zero, zero, zero, ptrs, 128,
+    );
+    let mut done5 = true;
+    for lane in 0..8 {
+        if counts[lane] < N {
+            rej_uniform_tail14_avx512(ptrs[lane], &mut a_polys[lane], &mut counts[lane]);
+            if counts[lane] < N {
+                done5 = false;
+            }
+        }
+    }
+    if done5 {
+        return;
+    }
+
+    // Ultra-rare squeeze 6+
     loop {
         keccak_f1600_x8(&mut st);
-        for w in 0..21 {
-            _mm512_storeu_si512(raw[w].as_mut_ptr() as *mut __m512i, st[w]);
-        }
-        let mut all_done = true;
+        transpose_8x8_u64_store(
+            st[0], st[1], st[2], st[3], st[4], st[5], st[6], st[7], ptrs, 0,
+        );
+        transpose_8x8_u64_store(
+            st[8], st[9], st[10], st[11], st[12], st[13], st[14], st[15], ptrs, 64,
+        );
+        transpose_8x8_u64_store(
+            st[16], st[17], st[18], st[19], st[20], zero, zero, zero, ptrs, 128,
+        );
+        let mut done = true;
         for lane in 0..8 {
             if counts[lane] < N {
-                for w in 0..21 {
-                    lane_blk[w] = raw[w][lane];
-                }
-                rej_uniform_avx512(
-                    lane_blk.as_ptr() as *const u8,
-                    &mut a_polys[lane],
-                    &mut counts[lane],
-                );
+                rej_uniform_first126_avx512(ptrs[lane], &mut a_polys[lane], &mut counts[lane]);
+                rej_uniform_tail14_avx512(ptrs[lane], &mut a_polys[lane], &mut counts[lane]);
                 if counts[lane] < N {
-                    all_done = false;
+                    done = false;
                 }
             }
         }
-        if all_done {
-            break;
+        if done {
+            return;
         }
     }
 }
 
 /// Generate 8 complete 1,312-byte FIPS 204 ML-DSA-44 public keys in parallel.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
 pub unsafe fn keygen_pk_8x(seeds: &[[u8; 32]; 8]) -> [[u8; PK_BYTES]; 8] {
     // Step 1: H(ξ || 4 || 4, 128) for all 8 seeds in ONE 8-lane Keccak-f[1600].
     let mut st = [_mm512_setzero_si512(); 25];
@@ -1231,11 +1569,8 @@ pub unsafe fn keygen_pk_8x(seeds: &[[u8; 32]; 8]) -> [[u8; PK_BYTES]; 8] {
         }
     }
 
-    let qinv_v = _mm512_set1_epi32(QINV);
     let mut pks = [[0u8; PK_BYTES]; 8];
     let mut s_polys = [[0i32; N + 16]; 8];
-    let mut s1_hat = [[0i32; N]; L];
-    let mut s1_hat_qinv = [[0i32; N]; L];
     let mut a_2rows = [[0i32; N + 16]; 8];
     let mut t_row = [0i32; N];
 
@@ -1248,17 +1583,12 @@ pub unsafe fn keygen_pk_8x(seeds: &[[u8; 32]; 8]) -> [[u8; PK_BYTES]; 8] {
         // ExpandS(ρ') -> all 8 secret polys (s1[0..4] + s2[0..4]) simultaneously
         expand_s_x8(&rho_primes[key], &mut s_polys);
 
-        // Forward NTT of s1[0..4] + precompute s1_hat * QINV once for all 4 rows of A
+        // Forward NTT of s1[0..4] directly in-place in s_polys[0..4]
         for j in 0..L {
-            s1_hat[j].copy_from_slice(&s_polys[j][..N]);
-            ntt_avx512(&mut s1_hat[j]);
-            let src = s1_hat[j].as_ptr() as *const __m512i;
-            let dst = s1_hat_qinv[j].as_mut_ptr() as *mut __m512i;
-            for r in 0..16 {
-                let x = _mm512_loadu_si512(src.add(r));
-                _mm512_storeu_si512(dst.add(r), _mm512_mullo_epi32(x, qinv_v));
-            }
+            let s_arr: &mut [i32; N] = (&mut s_polys[j][..N]).try_into().unwrap();
+            ntt_avx512(s_arr);
         }
+        let s1_hat: &[[i32; N + 16]; L] = (&s_polys[0..L]).try_into().unwrap();
 
         // ExpandA in 2 batches of 2 rows (8 entries each)
         for batch in 0..2 {
@@ -1270,7 +1600,7 @@ pub unsafe fn keygen_pk_8x(seeds: &[[u8; 32]; 8]) -> [[u8; PK_BYTES]; 8] {
                 let a_slice: &[[i32; N + 16]; L] = (&a_2rows[local_r * L..(local_r + 1) * L])
                     .try_into()
                     .unwrap();
-                pointwise_mac4_reduce(a_slice, &s1_hat, &s1_hat_qinv, &mut t_row);
+                pointwise_mac4_reduce(a_slice, s1_hat, &mut t_row);
                 intt_avx512(&mut t_row);
 
                 let dst: &mut [u8; 320] = (&mut pks[key][32 + row * 320..32 + (row + 1) * 320])
@@ -1323,7 +1653,7 @@ unsafe fn transpose_8x8_u32(r: [__m256i; 8]) -> [__m256i; 8] {
 
 /// 8-way AVX-512VL SHA-256 block compression (`VPTERNLOGD` + `VPRORD`, zero spills).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
 #[inline]
 unsafe fn sha256_compress_8way(state: &mut [__m256i; 8], w: &mut [__m256i; 16]) {
     #[inline(always)]
@@ -1359,14 +1689,12 @@ unsafe fn sha256_compress_8way(state: &mut [__m256i; 8], w: &mut [__m256i; 16]) 
                 w[$r & 15] = nw;
                 nw
             };
-            let ep1 = xor3(ror::<6>($e), ror::<11>($e), ror::<25>($e));
-            let t1 = _mm256_add_epi32(
-                _mm256_add_epi32($h, ep1),
-                _mm256_add_epi32(
-                    ch($e, $f, $g),
-                    _mm256_add_epi32(wr, _mm256_set1_epi32(SHA256_K[$r] as i32)),
-                ),
+            let h_wk = _mm256_add_epi32(
+                $h,
+                _mm256_add_epi32(wr, _mm256_set1_epi32(SHA256_K[$r] as i32)),
             );
+            let ep1 = xor3(ror::<6>($e), ror::<11>($e), ror::<25>($e));
+            let t1 = _mm256_add_epi32(_mm256_add_epi32(h_wk, ch($e, $f, $g)), ep1);
             let ep0 = xor3(ror::<2>($a), ror::<13>($a), ror::<22>($a));
             let t2 = _mm256_add_epi32(ep0, maj($a, $b, $c));
             $d = _mm256_add_epi32($d, t1);
@@ -1400,7 +1728,7 @@ unsafe fn sha256_compress_8way(state: &mut [__m256i; 8], w: &mut [__m256i; 16]) 
 /// Compute `pk_hash = SHA-256(pk)` for 8 × 1,312-byte public keys simultaneously
 /// using 8-way AVX-512VL SHA-256 (21 blocks, 100% SIMD lane utilization).
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
 pub unsafe fn sha256_pk_hash_8x(pks: &[[u8; PK_BYTES]; 8]) -> [[u8; 32]; 8] {
     let bswap = _mm256_load_si256(BSWAP32_MASK_64.0.as_ptr() as *const __m256i);
     let mut state = [
@@ -1549,12 +1877,384 @@ pub unsafe fn sha256_pk_hash_8x(pks: &[[u8; PK_BYTES]; 8]) -> [[u8; 32]; 8] {
     out
 }
 
+/// 2-way interleaved SHA-NI compression of two 1,312-byte public keys (21 blocks each).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3,sse4.1")]
+#[inline]
+unsafe fn sha256_pk_2x_shani(pk0: &[u8; PK_BYTES], pk1: &[u8; PK_BYTES]) -> ([u8; 32], [u8; 32]) {
+    let bswap32 = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    let bswap_rev = _mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+    let mut abef0 = _mm_set_epi32(
+        SHA256_IV[0] as i32,
+        SHA256_IV[1] as i32,
+        SHA256_IV[4] as i32,
+        SHA256_IV[5] as i32,
+    );
+    let mut cdgh0 = _mm_set_epi32(
+        SHA256_IV[2] as i32,
+        SHA256_IV[3] as i32,
+        SHA256_IV[6] as i32,
+        SHA256_IV[7] as i32,
+    );
+    let mut abef1 = abef0;
+    let mut cdgh1 = cdgh0;
+    let kptr = SHA256_K4.0.as_ptr() as *const __m128i;
+
+    macro_rules! rnd4_pair {
+        ($m0:expr, $m1:expr, $ki:expr) => {{
+            let kv = _mm_load_si128(kptr.add($ki));
+            let w0 = _mm_add_epi32($m0, kv);
+            let w1 = _mm_add_epi32($m1, kv);
+            cdgh0 = _mm_sha256rnds2_epu32(cdgh0, abef0, w0);
+            cdgh1 = _mm_sha256rnds2_epu32(cdgh1, abef1, w1);
+            let w0h = _mm_shuffle_epi32::<0x0E>(w0);
+            let w1h = _mm_shuffle_epi32::<0x0E>(w1);
+            abef0 = _mm_sha256rnds2_epu32(abef0, cdgh0, w0h);
+            abef1 = _mm_sha256rnds2_epu32(abef1, cdgh1, w1h);
+        }};
+    }
+
+    macro_rules! sched_step {
+        ($ma0:expr, $ma1:expr, $ma2:expr, $ma3:expr, $mb0:expr, $mb1:expr, $mb2:expr, $mb3:expr) => {{
+            let ta = _mm_sha256msg1_epu32($ma0, $ma1);
+            let tb = _mm_sha256msg1_epu32($mb0, $mb1);
+            let sa = _mm_add_epi32(ta, _mm_alignr_epi8::<4>($ma3, $ma2));
+            let sb = _mm_add_epi32(tb, _mm_alignr_epi8::<4>($mb3, $mb2));
+            $ma0 = _mm_sha256msg2_epu32(sa, $ma3);
+            $mb0 = _mm_sha256msg2_epu32(sb, $mb3);
+        }};
+    }
+
+    macro_rules! compress_block_pair {
+        ($a0:ident, $a1:ident, $a2:ident, $a3:ident, $b0:ident, $b1:ident, $b2:ident, $b3:ident) => {{
+            let abef0_save = abef0;
+            let cdgh0_save = cdgh0;
+            let abef1_save = abef1;
+            let cdgh1_save = cdgh1;
+
+            rnd4_pair!($a0, $b0, 0);
+            rnd4_pair!($a1, $b1, 1);
+            rnd4_pair!($a2, $b2, 2);
+            rnd4_pair!($a3, $b3, 3);
+
+            for g in 0..3usize {
+                let base = 4 + 4 * g;
+                sched_step!($a0, $a1, $a2, $a3, $b0, $b1, $b2, $b3);
+                rnd4_pair!($a0, $b0, base);
+                sched_step!($a1, $a2, $a3, $a0, $b1, $b2, $b3, $b0);
+                rnd4_pair!($a1, $b1, base + 1);
+                sched_step!($a2, $a3, $a0, $a1, $b2, $b3, $b0, $b1);
+                rnd4_pair!($a2, $b2, base + 2);
+                sched_step!($a3, $a0, $a1, $a2, $b3, $b0, $b1, $b2);
+                rnd4_pair!($a3, $b3, base + 3);
+            }
+
+            abef0 = _mm_add_epi32(abef0, abef0_save);
+            cdgh0 = _mm_add_epi32(cdgh0, cdgh0_save);
+            abef1 = _mm_add_epi32(abef1, abef1_save);
+            cdgh1 = _mm_add_epi32(cdgh1, cdgh1_save);
+        }};
+    }
+
+    for blk in 0..20usize {
+        let p0 = pk0.as_ptr().add(64 * blk);
+        let p1 = pk1.as_ptr().add(64 * blk);
+        let mut a0 = _mm_shuffle_epi8(_mm_loadu_si128(p0 as *const __m128i), bswap32);
+        let mut a1 = _mm_shuffle_epi8(_mm_loadu_si128(p0.add(16) as *const __m128i), bswap32);
+        let mut a2 = _mm_shuffle_epi8(_mm_loadu_si128(p0.add(32) as *const __m128i), bswap32);
+        let mut a3 = _mm_shuffle_epi8(_mm_loadu_si128(p0.add(48) as *const __m128i), bswap32);
+        let mut b0 = _mm_shuffle_epi8(_mm_loadu_si128(p1 as *const __m128i), bswap32);
+        let mut b1 = _mm_shuffle_epi8(_mm_loadu_si128(p1.add(16) as *const __m128i), bswap32);
+        let mut b2 = _mm_shuffle_epi8(_mm_loadu_si128(p1.add(32) as *const __m128i), bswap32);
+        let mut b3 = _mm_shuffle_epi8(_mm_loadu_si128(p1.add(48) as *const __m128i), bswap32);
+        compress_block_pair!(a0, a1, a2, a3, b0, b1, b2, b3);
+    }
+
+    // Final block (bytes 1280..1312 || 0x80 || 0*23 || 0x2900)
+    let p0 = pk0.as_ptr().add(1280);
+    let p1 = pk1.as_ptr().add(1280);
+    let pad2 = _mm_setr_epi32(0x8000_0000u32 as i32, 0, 0, 0);
+    let pad3 = _mm_setr_epi32(0, 0, 0, 0x0000_2900);
+    let mut a0 = _mm_shuffle_epi8(_mm_loadu_si128(p0 as *const __m128i), bswap32);
+    let mut a1 = _mm_shuffle_epi8(_mm_loadu_si128(p0.add(16) as *const __m128i), bswap32);
+    let mut a2 = pad2;
+    let mut a3 = pad3;
+    let mut b0 = _mm_shuffle_epi8(_mm_loadu_si128(p1 as *const __m128i), bswap32);
+    let mut b1 = _mm_shuffle_epi8(_mm_loadu_si128(p1.add(16) as *const __m128i), bswap32);
+    let mut b2 = pad2;
+    let mut b3 = pad3;
+    compress_block_pair!(a0, a1, a2, a3, b0, b1, b2, b3);
+
+    let mut out0 = [0u8; 32];
+    let mut out1 = [0u8; 32];
+    _mm_storeu_si128(
+        out0.as_mut_ptr() as *mut __m128i,
+        _mm_shuffle_epi8(_mm_unpackhi_epi64(cdgh0, abef0), bswap_rev),
+    );
+    _mm_storeu_si128(
+        out0.as_mut_ptr().add(16) as *mut __m128i,
+        _mm_shuffle_epi8(_mm_unpacklo_epi64(cdgh0, abef0), bswap_rev),
+    );
+    _mm_storeu_si128(
+        out1.as_mut_ptr() as *mut __m128i,
+        _mm_shuffle_epi8(_mm_unpackhi_epi64(cdgh1, abef1), bswap_rev),
+    );
+    _mm_storeu_si128(
+        out1.as_mut_ptr().add(16) as *mut __m128i,
+        _mm_shuffle_epi8(_mm_unpacklo_epi64(cdgh1, abef1), bswap_rev),
+    );
+    (out0, out1)
+}
+
+/// Compute `pk_hash = SHA-256(pk)` for 8 public keys via 4× 2-way interleaved SHA-NI.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3,sse4.1")]
+pub unsafe fn sha256_pk_hash_8x_shani(pks: &[[u8; PK_BYTES]; 8]) -> [[u8; 32]; 8] {
+    let (h0, h1) = sha256_pk_2x_shani(&pks[0], &pks[1]);
+    let (h2, h3) = sha256_pk_2x_shani(&pks[2], &pks[3]);
+    let (h4, h5) = sha256_pk_2x_shani(&pks[4], &pks[5]);
+    let (h6, h7) = sha256_pk_2x_shani(&pks[6], &pks[7]);
+    [h0, h1, h2, h3, h4, h5, h6, h7]
+}
+
+/// Compute `pk_hash = SHA-256(pk)` for 16 × 1,312-byte public keys simultaneously
+/// using full 512-bit 16-way AVX-512 SHA-256 (`VPTERNLOGD` + `VPRORD`, 21 blocks).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
+#[inline(never)]
+pub unsafe fn sha256_pk_hash_16x(
+    pks0: &[[u8; PK_BYTES]; 8],
+    pks1: &[[u8; PK_BYTES]; 8],
+) -> ([[u8; 32]; 8], [[u8; 32]; 8]) {
+    #[inline(always)]
+    unsafe fn ror<const R: i32>(x: __m512i) -> __m512i {
+        _mm512_ror_epi32::<R>(x)
+    }
+    #[inline(always)]
+    unsafe fn xor3(a: __m512i, b: __m512i, c: __m512i) -> __m512i {
+        _mm512_ternarylogic_epi32::<0x96>(a, b, c)
+    }
+    #[inline(always)]
+    unsafe fn ch(e: __m512i, f: __m512i, g: __m512i) -> __m512i {
+        _mm512_ternarylogic_epi32::<0xCA>(e, f, g)
+    }
+    #[inline(always)]
+    unsafe fn maj(a: __m512i, b: __m512i, c: __m512i) -> __m512i {
+        _mm512_ternarylogic_epi32::<0xE8>(a, b, c)
+    }
+
+    let bswap = _mm512_load_si512(BSWAP32_MASK_64.0.as_ptr() as *const __m512i);
+    let mut state = [
+        _mm512_set1_epi32(SHA256_IV[0] as i32),
+        _mm512_set1_epi32(SHA256_IV[1] as i32),
+        _mm512_set1_epi32(SHA256_IV[2] as i32),
+        _mm512_set1_epi32(SHA256_IV[3] as i32),
+        _mm512_set1_epi32(SHA256_IV[4] as i32),
+        _mm512_set1_epi32(SHA256_IV[5] as i32),
+        _mm512_set1_epi32(SHA256_IV[6] as i32),
+        _mm512_set1_epi32(SHA256_IV[7] as i32),
+    ];
+
+    macro_rules! load_transpose_16x8 {
+        ($off:expr) => {{
+            let mut r = [_mm512_setzero_si512(); 8];
+            for i in 0..8 {
+                let lo = _mm256_loadu_si256(pks0[i].as_ptr().add($off) as *const __m256i);
+                let hi = _mm256_loadu_si256(pks1[i].as_ptr().add($off) as *const __m256i);
+                let v = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
+                r[i] = _mm512_shuffle_epi8(v, bswap);
+            }
+            let t0 = _mm512_unpacklo_epi32(r[0], r[1]);
+            let t1 = _mm512_unpackhi_epi32(r[0], r[1]);
+            let t2 = _mm512_unpacklo_epi32(r[2], r[3]);
+            let t3 = _mm512_unpackhi_epi32(r[2], r[3]);
+            let t4 = _mm512_unpacklo_epi32(r[4], r[5]);
+            let t5 = _mm512_unpackhi_epi32(r[4], r[5]);
+            let t6 = _mm512_unpacklo_epi32(r[6], r[7]);
+            let t7 = _mm512_unpackhi_epi32(r[6], r[7]);
+
+            let u0 = _mm512_unpacklo_epi64(t0, t2);
+            let u1 = _mm512_unpackhi_epi64(t0, t2);
+            let u2 = _mm512_unpacklo_epi64(t1, t3);
+            let u3 = _mm512_unpackhi_epi64(t1, t3);
+            let u4 = _mm512_unpacklo_epi64(t4, t6);
+            let u5 = _mm512_unpackhi_epi64(t4, t6);
+            let u6 = _mm512_unpacklo_epi64(t5, t7);
+            let u7 = _mm512_unpackhi_epi64(t5, t7);
+
+            // Lane order: [K0..3, K8..11, K4..7, K12..15]
+            [
+                _mm512_shuffle_i32x4::<0x88>(u0, u4),
+                _mm512_shuffle_i32x4::<0x88>(u1, u5),
+                _mm512_shuffle_i32x4::<0x88>(u2, u6),
+                _mm512_shuffle_i32x4::<0x88>(u3, u7),
+                _mm512_shuffle_i32x4::<0xDD>(u0, u4),
+                _mm512_shuffle_i32x4::<0xDD>(u1, u5),
+                _mm512_shuffle_i32x4::<0xDD>(u2, u6),
+                _mm512_shuffle_i32x4::<0xDD>(u3, u7),
+            ]
+        }};
+    }
+
+    macro_rules! compress_16way {
+        ($w:ident) => {{
+            macro_rules! rnd16 {
+                ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $r:expr) => {{
+                    let wr = if $r < 16 {
+                        $w[$r]
+                    } else {
+                        let w15 = $w[($r - 15) & 15];
+                        let w2 = $w[($r - 2) & 15];
+                        let s0 = xor3(ror::<7>(w15), ror::<18>(w15), _mm512_srli_epi32(w15, 3));
+                        let s1 = xor3(ror::<17>(w2), ror::<19>(w2), _mm512_srli_epi32(w2, 10));
+                        let nw = _mm512_add_epi32(
+                            _mm512_add_epi32($w[$r & 15], s0),
+                            _mm512_add_epi32($w[($r - 7) & 15], s1),
+                        );
+                        $w[$r & 15] = nw;
+                        nw
+                    };
+                    let h_wk = _mm512_add_epi32(
+                        $h,
+                        _mm512_add_epi32(wr, _mm512_set1_epi32(SHA256_K[$r] as i32)),
+                    );
+                    let ep1 = xor3(ror::<6>($e), ror::<11>($e), ror::<25>($e));
+                    let t1 = _mm512_add_epi32(_mm512_add_epi32(h_wk, ch($e, $f, $g)), ep1);
+                    let ep0 = xor3(ror::<2>($a), ror::<13>($a), ror::<22>($a));
+                    let t2 = _mm512_add_epi32(ep0, maj($a, $b, $c));
+                    $d = _mm512_add_epi32($d, t1);
+                    $h = _mm512_add_epi32(t1, t2);
+                }};
+            }
+
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+            for base in (0..64).step_by(8) {
+                rnd16!(a, b, c, d, e, f, g, h, base);
+                rnd16!(h, a, b, c, d, e, f, g, base + 1);
+                rnd16!(g, h, a, b, c, d, e, f, base + 2);
+                rnd16!(f, g, h, a, b, c, d, e, base + 3);
+                rnd16!(e, f, g, h, a, b, c, d, base + 4);
+                rnd16!(d, e, f, g, h, a, b, c, base + 5);
+                rnd16!(c, d, e, f, g, h, a, b, base + 6);
+                rnd16!(b, c, d, e, f, g, h, a, base + 7);
+            }
+            state[0] = _mm512_add_epi32(state[0], a);
+            state[1] = _mm512_add_epi32(state[1], b);
+            state[2] = _mm512_add_epi32(state[2], c);
+            state[3] = _mm512_add_epi32(state[3], d);
+            state[4] = _mm512_add_epi32(state[4], e);
+            state[5] = _mm512_add_epi32(state[5], f);
+            state[6] = _mm512_add_epi32(state[6], g);
+            state[7] = _mm512_add_epi32(state[7], h);
+        }};
+    }
+
+    let mut w = [_mm512_setzero_si512(); 16];
+    for blk in 0..20usize {
+        let off = blk * 64;
+        let lo = load_transpose_16x8!(off);
+        let hi = load_transpose_16x8!(off + 32);
+        w[0..8].copy_from_slice(&lo);
+        w[8..16].copy_from_slice(&hi);
+        compress_16way!(w);
+    }
+
+    // Final block (block 20)
+    let lo = load_transpose_16x8!(1280);
+    w[0..8].copy_from_slice(&lo);
+    let zero = _mm512_setzero_si512();
+    w[8] = _mm512_set1_epi32(0x8000_0000u32 as i32);
+    w[9] = zero;
+    w[10] = zero;
+    w[11] = zero;
+    w[12] = zero;
+    w[13] = zero;
+    w[14] = zero;
+    w[15] = _mm512_set1_epi32(0x0000_2900);
+    compress_16way!(w);
+
+    // Transpose 16×8 state back to (out0[0..8], out1[0..8])
+    let h0 = _mm512_shuffle_epi8(state[0], bswap);
+    let h1 = _mm512_shuffle_epi8(state[1], bswap);
+    let h2 = _mm512_shuffle_epi8(state[2], bswap);
+    let h3 = _mm512_shuffle_epi8(state[3], bswap);
+    let h4 = _mm512_shuffle_epi8(state[4], bswap);
+    let h5 = _mm512_shuffle_epi8(state[5], bswap);
+    let h6 = _mm512_shuffle_epi8(state[6], bswap);
+    let h7 = _mm512_shuffle_epi8(state[7], bswap);
+
+    let t0 = _mm512_unpacklo_epi32(h0, h1);
+    let t1 = _mm512_unpackhi_epi32(h0, h1);
+    let t2 = _mm512_unpacklo_epi32(h2, h3);
+    let t3 = _mm512_unpackhi_epi32(h2, h3);
+    let t4 = _mm512_unpacklo_epi32(h4, h5);
+    let t5 = _mm512_unpackhi_epi32(h4, h5);
+    let t6 = _mm512_unpacklo_epi32(h6, h7);
+    let t7 = _mm512_unpackhi_epi32(h6, h7);
+
+    let u0 = _mm512_unpacklo_epi64(t0, t2);
+    let u1 = _mm512_unpackhi_epi64(t0, t2);
+    let u2 = _mm512_unpacklo_epi64(t1, t3);
+    let u3 = _mm512_unpackhi_epi64(t1, t3);
+    let u4 = _mm512_unpacklo_epi64(t4, t6);
+    let u5 = _mm512_unpackhi_epi64(t4, t6);
+    let u6 = _mm512_unpacklo_epi64(t5, t7);
+    let u7 = _mm512_unpackhi_epi64(t5, t7);
+
+    let idx_lo_arr: [i64; 8] = [0, 1, 8, 9, 2, 3, 10, 11];
+    let idx_hi_arr: [i64; 8] = [4, 5, 12, 13, 6, 7, 14, 15];
+    let idx_lo = _mm512_loadu_si512(idx_lo_arr.as_ptr() as *const __m512i);
+    let idx_hi = _mm512_loadu_si512(idx_hi_arr.as_ptr() as *const __m512i);
+
+    let mut out0 = [[0u8; 32]; 8];
+    let mut out1 = [[0u8; 32]; 8];
+
+    macro_rules! store_pair {
+        ($ua:ident, $ub:ident, $idx:ident, $k:expr) => {{
+            let p = _mm512_permutex2var_epi64($ua, $idx, $ub);
+            _mm256_storeu_si256(out0[$k].as_mut_ptr() as *mut __m256i, _mm512_castsi512_si256(p));
+            _mm256_storeu_si256(
+                out1[$k].as_mut_ptr() as *mut __m256i,
+                _mm512_extracti64x4_epi64::<1>(p),
+            );
+        }};
+    }
+
+    store_pair!(u0, u4, idx_lo, 0);
+    store_pair!(u1, u5, idx_lo, 1);
+    store_pair!(u2, u6, idx_lo, 2);
+    store_pair!(u3, u7, idx_lo, 3);
+    store_pair!(u0, u4, idx_hi, 4);
+    store_pair!(u1, u5, idx_hi, 5);
+    store_pair!(u2, u6, idx_hi, 6);
+    store_pair!(u3, u7, idx_hi, 7);
+
+    (out0, out1)
+}
+
+/// 16-key batched AVX-512 ML-DSA-44 KeyGen -> 16 × `pk_hash = SHA-256(pk)`
+/// using full 512-bit 16-way SHA-256 for `pk_hash`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
+pub unsafe fn keygen_pk_hash_16x(
+    seeds0: &[[u8; 32]; 8],
+    seeds1: &[[u8; 32]; 8],
+) -> ([[u8; 32]; 8], [[u8; 32]; 8]) {
+    let pks0 = keygen_pk_8x(seeds0);
+    let pks1 = keygen_pk_8x(seeds1);
+    sha256_pk_hash_16x(&pks0, &pks1)
+}
+
 /// 8-lane AVX-512 ML-DSA-44 KeyGen -> 8 × `pk_hash = SHA-256(pk)`.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
 pub unsafe fn keygen_pk_hash_8x(seeds: &[[u8; 32]; 8]) -> [[u8; 32]; 8] {
     let pks = keygen_pk_8x(seeds);
-    sha256_pk_hash_8x(&pks)
+    if has_sha_ni() {
+        sha256_pk_hash_8x_shani(&pks)
+    } else {
+        sha256_pk_hash_8x(&pks)
+    }
 }
 
 // ─── 6. 16-Way AVX-512 Hoisted SHA-256 Typed-Signer Bump Sweep ──────────────
@@ -1758,16 +2458,13 @@ impl HoistedBatch16 {
     }
 }
 
-/// 16-way AVX-512 hoisted SHA-256 for SIMD-0759 typed-signer addresses.
-///
-/// Resumes Block 0 at round 11 with a 16-word rolling ZMM schedule (fitting 8 state +
-/// 16 schedule + temps inside 32 ZMMs with zero spills), uses `VPTERNLOGD`
-/// (`0xCA` Ch, `0xE8` Maj, `0x96` XOR3) and `VPRORD`, and runs Block 1 with compile-time
-/// `TYPED_SIGNER_W1_K[64]`. Returns the 8 big-endian digest words across 16 lanes.
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
-#[inline(never)]
-unsafe fn sha256_16way_typed_signer(
+/// 16-way AVX-512 hoisted SHA-256 Block 0 (rounds 11..63 + IV add).
+/// Uses a 4-cycle critical-path addition tree (`((h + wk) + ch) + ep1`) and a
+/// 16-word rolling ZMM schedule (zero stack spills).
+#[cfg(all(test, target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
+#[inline]
+unsafe fn sha256_16way_block0(
     batch: &HoistedBatch16,
     bumps_shifted: __m512i,
 ) -> [__m512i; 8] {
@@ -1798,11 +2495,9 @@ unsafe fn sha256_16way_typed_signer(
 
     macro_rules! round16 {
         ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $wk:expr) => {{
+            let h_wk = _mm512_add_epi32($h, $wk);
             let ep1 = xor3(ror::<6>($e), ror::<11>($e), ror::<25>($e));
-            let t1 = _mm512_add_epi32(
-                _mm512_add_epi32($h, ep1),
-                _mm512_add_epi32(ch($e, $f, $g), $wk),
-            );
+            let t1 = _mm512_add_epi32(_mm512_add_epi32(h_wk, ch($e, $f, $g)), ep1);
             let ep0 = xor3(ror::<2>($a), ror::<13>($a), ror::<22>($a));
             let t2 = _mm512_add_epi32(ep0, maj($a, $b, $c));
             $d = _mm512_add_epi32($d, t1);
@@ -1839,24 +2534,6 @@ unsafe fn sha256_16way_typed_signer(
         }};
     }
 
-    macro_rules! rounds8_wk {
-        ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $base:expr) => {{
-            round16!($a, $b, $c, $d, $e, $f, $g, $h, _mm512_set1_epi32(TYPED_SIGNER_W1_K[$base] as i32));
-            round16!($h, $a, $b, $c, $d, $e, $f, $g, _mm512_set1_epi32(TYPED_SIGNER_W1_K[$base + 1] as i32));
-            round16!($g, $h, $a, $b, $c, $d, $e, $f, _mm512_set1_epi32(TYPED_SIGNER_W1_K[$base + 2] as i32));
-            round16!($f, $g, $h, $a, $b, $c, $d, $e, _mm512_set1_epi32(TYPED_SIGNER_W1_K[$base + 3] as i32));
-            round16!($e, $f, $g, $h, $a, $b, $c, $d, _mm512_set1_epi32(TYPED_SIGNER_W1_K[$base + 4] as i32));
-            round16!($d, $e, $f, $g, $h, $a, $b, $c, _mm512_set1_epi32(TYPED_SIGNER_W1_K[$base + 5] as i32));
-            round16!($c, $d, $e, $f, $g, $h, $a, $b, _mm512_set1_epi32(TYPED_SIGNER_W1_K[$base + 6] as i32));
-            round16!($b, $c, $d, $e, $f, $g, $h, $a, _mm512_set1_epi32(TYPED_SIGNER_W1_K[$base + 7] as i32));
-        }};
-    }
-
-    // 16-entry rolling message schedule buffer:
-    //   w[0..10]  = W[16..26]
-    //   w[10]     = W[10]
-    //   w[11]     = W[11]
-    //   w[12..16] = W[12..16] = 0
     let zero = _mm512_setzero_si512();
     let w11 = _mm512_or_si512(batch.w11_hi, bumps_shifted);
     let w18 = _mm512_add_epi32(batch.w18_base, w11);
@@ -1884,7 +2561,6 @@ unsafe fn sha256_16way_typed_signer(
         zero,
     ];
 
-    // Block 0: resume at round 11
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = batch.state_r10;
     round16!(
         a,
@@ -1901,7 +2577,6 @@ unsafe fn sha256_16way_typed_signer(
     round16!(g, h, a, b, c, d, e, f, _mm512_set1_epi32(SHA256_K[13] as i32));
     round16!(f, g, h, a, b, c, d, e, _mm512_set1_epi32(SHA256_K[14] as i32));
     round16!(e, f, g, h, a, b, c, d, _mm512_set1_epi32(SHA256_K[15] as i32));
-    // Re-align after 5 rounds back to canonical (a..h)
     let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (d, e, f, g, h, a, b, c);
 
     macro_rules! rounds8_sched {
@@ -1917,7 +2592,6 @@ unsafe fn sha256_16way_typed_signer(
         }};
     }
 
-    // Rounds 16..63 using the 16-word rolling window (compile-time indices -> 16 ZMMs, 0 spills)
     rounds8_sched!(a, b, c, d, e, f, g, h, w, 16);
     rounds8_sched!(a, b, c, d, e, f, g, h, w, 24);
     rounds8_sched!(a, b, c, d, e, f, g, h, w, 32);
@@ -1925,16 +2599,69 @@ unsafe fn sha256_16way_typed_signer(
     rounds8_sched!(a, b, c, d, e, f, g, h, w, 48);
     rounds8_sched!(a, b, c, d, e, f, g, h, w, 56);
 
-    let h0 = _mm512_add_epi32(_mm512_set1_epi32(SHA256_IV[0] as i32), a);
-    let h1 = _mm512_add_epi32(_mm512_set1_epi32(SHA256_IV[1] as i32), b);
-    let h2 = _mm512_add_epi32(_mm512_set1_epi32(SHA256_IV[2] as i32), c);
-    let h3 = _mm512_add_epi32(_mm512_set1_epi32(SHA256_IV[3] as i32), d);
-    let h4 = _mm512_add_epi32(_mm512_set1_epi32(SHA256_IV[4] as i32), e);
-    let h5 = _mm512_add_epi32(_mm512_set1_epi32(SHA256_IV[5] as i32), f);
-    let h6 = _mm512_add_epi32(_mm512_set1_epi32(SHA256_IV[6] as i32), g);
-    let h7 = _mm512_add_epi32(_mm512_set1_epi32(SHA256_IV[7] as i32), h);
+    [
+        _mm512_add_epi32(_mm512_set1_epi32(SHA256_IV[0] as i32), a),
+        _mm512_add_epi32(_mm512_set1_epi32(SHA256_IV[1] as i32), b),
+        _mm512_add_epi32(_mm512_set1_epi32(SHA256_IV[2] as i32), c),
+        _mm512_add_epi32(_mm512_set1_epi32(SHA256_IV[3] as i32), d),
+        _mm512_add_epi32(_mm512_set1_epi32(SHA256_IV[4] as i32), e),
+        _mm512_add_epi32(_mm512_set1_epi32(SHA256_IV[5] as i32), f),
+        _mm512_add_epi32(_mm512_set1_epi32(SHA256_IV[6] as i32), g),
+        _mm512_add_epi32(_mm512_set1_epi32(SHA256_IV[7] as i32), h),
+    ]
+}
 
-    // Block 1: fully precomputed schedule + K in TYPED_SIGNER_W1_K
+/// 16-way AVX-512 hoisted SHA-256 for SIMD-0759 typed-signer addresses.
+#[cfg(all(test, target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
+#[inline(never)]
+unsafe fn sha256_16way_typed_signer(
+    batch: &HoistedBatch16,
+    bumps_shifted: __m512i,
+) -> [__m512i; 8] {
+    #[inline(always)]
+    unsafe fn ror<const N: i32>(x: __m512i) -> __m512i {
+        _mm512_ror_epi32::<N>(x)
+    }
+    #[inline(always)]
+    unsafe fn xor3(a: __m512i, b: __m512i, c: __m512i) -> __m512i {
+        _mm512_ternarylogic_epi32::<0x96>(a, b, c)
+    }
+    #[inline(always)]
+    unsafe fn ch(e: __m512i, f: __m512i, g: __m512i) -> __m512i {
+        _mm512_ternarylogic_epi32::<0xCA>(e, f, g)
+    }
+    #[inline(always)]
+    unsafe fn maj(a: __m512i, b: __m512i, c: __m512i) -> __m512i {
+        _mm512_ternarylogic_epi32::<0xE8>(a, b, c)
+    }
+
+    macro_rules! round16 {
+        ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $wk:expr) => {{
+            let h_wk = _mm512_add_epi32($h, $wk);
+            let ep1 = xor3(ror::<6>($e), ror::<11>($e), ror::<25>($e));
+            let t1 = _mm512_add_epi32(_mm512_add_epi32(h_wk, ch($e, $f, $g)), ep1);
+            let ep0 = xor3(ror::<2>($a), ror::<13>($a), ror::<22>($a));
+            let t2 = _mm512_add_epi32(ep0, maj($a, $b, $c));
+            $d = _mm512_add_epi32($d, t1);
+            $h = _mm512_add_epi32(t1, t2);
+        }};
+    }
+
+    macro_rules! rounds8_wk {
+        ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $base:expr) => {{
+            round16!($a, $b, $c, $d, $e, $f, $g, $h, _mm512_set1_epi32(TYPED_SIGNER_W1_K[$base] as i32));
+            round16!($h, $a, $b, $c, $d, $e, $f, $g, _mm512_set1_epi32(TYPED_SIGNER_W1_K[$base + 1] as i32));
+            round16!($g, $h, $a, $b, $c, $d, $e, $f, _mm512_set1_epi32(TYPED_SIGNER_W1_K[$base + 2] as i32));
+            round16!($f, $g, $h, $a, $b, $c, $d, $e, _mm512_set1_epi32(TYPED_SIGNER_W1_K[$base + 3] as i32));
+            round16!($e, $f, $g, $h, $a, $b, $c, $d, _mm512_set1_epi32(TYPED_SIGNER_W1_K[$base + 4] as i32));
+            round16!($d, $e, $f, $g, $h, $a, $b, $c, _mm512_set1_epi32(TYPED_SIGNER_W1_K[$base + 5] as i32));
+            round16!($c, $d, $e, $f, $g, $h, $a, $b, _mm512_set1_epi32(TYPED_SIGNER_W1_K[$base + 6] as i32));
+            round16!($b, $c, $d, $e, $f, $g, $h, $a, _mm512_set1_epi32(TYPED_SIGNER_W1_K[$base + 7] as i32));
+        }};
+    }
+
+    let [h0, h1, h2, h3, h4, h5, h6, h7] = sha256_16way_block0(batch, bumps_shifted);
     let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) =
         (h0, h1, h2, h3, h4, h5, h6, h7);
     for base in (0..64).step_by(8) {
@@ -1951,6 +2678,255 @@ unsafe fn sha256_16way_typed_signer(
         _mm512_add_epi32(h6, g),
         _mm512_add_epi32(h7, h),
     ]
+}
+
+/// 32-way AVX-512 hoisted SHA-256: runs **2-way interleaved Block 0 AND 2-way
+/// interleaved Block 1** across 32 bumps simultaneously, hiding SHA-256's serial
+/// round latency and saturating Zen 5's dual 512-bit ALU pipes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
+#[inline(never)]
+unsafe fn sha256_32way_typed_signer(
+    batch0: &HoistedBatch16,
+    bumps0: __m512i,
+    batch1: &HoistedBatch16,
+    bumps1: __m512i,
+) -> ([__m512i; 8], [__m512i; 8]) {
+    #[inline(always)]
+    unsafe fn ror<const N: i32>(x: __m512i) -> __m512i {
+        _mm512_ror_epi32::<N>(x)
+    }
+    #[inline(always)]
+    unsafe fn xor3(a: __m512i, b: __m512i, c: __m512i) -> __m512i {
+        _mm512_ternarylogic_epi32::<0x96>(a, b, c)
+    }
+    #[inline(always)]
+    unsafe fn ch(e: __m512i, f: __m512i, g: __m512i) -> __m512i {
+        _mm512_ternarylogic_epi32::<0xCA>(e, f, g)
+    }
+    #[inline(always)]
+    unsafe fn maj(a: __m512i, b: __m512i, c: __m512i) -> __m512i {
+        _mm512_ternarylogic_epi32::<0xE8>(a, b, c)
+    }
+    #[inline(always)]
+    unsafe fn sig0(x: __m512i) -> __m512i {
+        xor3(ror::<7>(x), ror::<18>(x), _mm512_srli_epi32(x, 3))
+    }
+    #[inline(always)]
+    unsafe fn sig1(x: __m512i) -> __m512i {
+        xor3(ror::<17>(x), ror::<19>(x), _mm512_srli_epi32(x, 10))
+    }
+
+    macro_rules! round32_pair {
+        (
+            $a0:ident, $b0:ident, $c0:ident, $d0:ident, $e0:ident, $f0:ident, $g0:ident, $h0:ident,
+            $a1:ident, $b1:ident, $c1:ident, $d1:ident, $e1:ident, $f1:ident, $g1:ident, $h1:ident,
+            $wk0:expr, $wk1:expr
+        ) => {{
+            let hw0 = _mm512_add_epi32($h0, $wk0);
+            let hw1 = _mm512_add_epi32($h1, $wk1);
+            let ep1_0 = xor3(ror::<6>($e0), ror::<11>($e0), ror::<25>($e0));
+            let ep1_1 = xor3(ror::<6>($e1), ror::<11>($e1), ror::<25>($e1));
+            let t1_0 = _mm512_add_epi32(_mm512_add_epi32(hw0, ch($e0, $f0, $g0)), ep1_0);
+            let t1_1 = _mm512_add_epi32(_mm512_add_epi32(hw1, ch($e1, $f1, $g1)), ep1_1);
+
+            let ep0_0 = xor3(ror::<2>($a0), ror::<13>($a0), ror::<22>($a0));
+            let ep0_1 = xor3(ror::<2>($a1), ror::<13>($a1), ror::<22>($a1));
+            let t2_0 = _mm512_add_epi32(ep0_0, maj($a0, $b0, $c0));
+            let t2_1 = _mm512_add_epi32(ep0_1, maj($a1, $b1, $c1));
+
+            $d0 = _mm512_add_epi32($d0, t1_0);
+            $d1 = _mm512_add_epi32($d1, t1_1);
+            $h0 = _mm512_add_epi32(t1_0, t2_0);
+            $h1 = _mm512_add_epi32(t1_1, t2_1);
+        }};
+    }
+
+    // ── Block 0: 2-way interleaved (16 state ZMMs in registers, rolling w0/w1 in L1d) ──
+    let zero = _mm512_setzero_si512();
+    let w11_0 = _mm512_or_si512(batch0.w11_hi, bumps0);
+    let w11_1 = _mm512_or_si512(batch1.w11_hi, bumps1);
+    let w18_0 = _mm512_add_epi32(batch0.w18_base, w11_0);
+    let w18_1 = _mm512_add_epi32(batch1.w18_base, w11_1);
+    let w20_0 = _mm512_add_epi32(sig1(w18_0), batch0.w20_base);
+    let w20_1 = _mm512_add_epi32(sig1(w18_1), batch1.w20_base);
+    let w22_0 = _mm512_add_epi32(sig1(w20_0), batch0.w22_base);
+    let w22_1 = _mm512_add_epi32(sig1(w20_1), batch1.w22_base);
+    let w24_0 = _mm512_add_epi32(sig1(w22_0), batch0.w24_base);
+    let w24_1 = _mm512_add_epi32(sig1(w22_1), batch1.w24_base);
+    let w25_0 = _mm512_add_epi32(batch0.w25_base, w18_0);
+    let w25_1 = _mm512_add_epi32(batch1.w25_base, w18_1);
+
+    let mut w0 = [
+        batch0.w16, batch0.w17, w18_0, batch0.w19, w20_0, batch0.w21, w22_0, batch0.w23,
+        w24_0, w25_0, batch0.w10, w11_0, zero, zero, zero, zero,
+    ];
+    let mut w1 = [
+        batch1.w16, batch1.w17, w18_1, batch1.w19, w20_1, batch1.w21, w22_1, batch1.w23,
+        w24_1, w25_1, batch1.w10, w11_1, zero, zero, zero, zero,
+    ];
+
+    let [mut a0, mut b0, mut c0, mut d0, mut e0, mut f0, mut g0, mut h0] = batch0.state_r10;
+    let [mut a1, mut b1, mut c1, mut d1, mut e1, mut f1, mut g1, mut h1] = batch1.state_r10;
+
+    {
+        let k11 = _mm512_set1_epi32(SHA256_K[11] as i32);
+        round32_pair!(
+            a0, b0, c0, d0, e0, f0, g0, h0,
+            a1, b1, c1, d1, e1, f1, g1, h1,
+            _mm512_add_epi32(w11_0, k11),
+            _mm512_add_epi32(w11_1, k11)
+        );
+        let k12 = _mm512_set1_epi32(SHA256_K[12] as i32);
+        round32_pair!(h0, a0, b0, c0, d0, e0, f0, g0, h1, a1, b1, c1, d1, e1, f1, g1, k12, k12);
+        let k13 = _mm512_set1_epi32(SHA256_K[13] as i32);
+        round32_pair!(g0, h0, a0, b0, c0, d0, e0, f0, g1, h1, a1, b1, c1, d1, e1, f1, k13, k13);
+        let k14 = _mm512_set1_epi32(SHA256_K[14] as i32);
+        round32_pair!(f0, g0, h0, a0, b0, c0, d0, e0, f1, g1, h1, a1, b1, c1, d1, e1, k14, k14);
+        let k15 = _mm512_set1_epi32(SHA256_K[15] as i32);
+        round32_pair!(e0, f0, g0, h0, a0, b0, c0, d0, e1, f1, g1, h1, a1, b1, c1, d1, k15, k15);
+    }
+    let (mut a0, mut b0, mut c0, mut d0, mut e0, mut f0, mut g0, mut h0) =
+        (d0, e0, f0, g0, h0, a0, b0, c0);
+    let (mut a1, mut b1, mut c1, mut d1, mut e1, mut f1, mut g1, mut h1) =
+        (d1, e1, f1, g1, h1, a1, b1, c1);
+
+    macro_rules! round32_sched {
+        (
+            $a0:ident, $b0:ident, $c0:ident, $d0:ident, $e0:ident, $f0:ident, $g0:ident, $h0:ident,
+            $a1:ident, $b1:ident, $c1:ident, $d1:ident, $e1:ident, $f1:ident, $g1:ident, $h1:ident,
+            $r:expr
+        ) => {{
+            let (wr0, wr1) = if $r < 26 {
+                (w0[$r & 15], w1[$r & 15])
+            } else {
+                let nw0 = _mm512_add_epi32(
+                    _mm512_add_epi32(sig1(w0[($r - 2) & 15]), w0[($r - 7) & 15]),
+                    _mm512_add_epi32(sig0(w0[($r - 15) & 15]), w0[$r & 15]),
+                );
+                let nw1 = _mm512_add_epi32(
+                    _mm512_add_epi32(sig1(w1[($r - 2) & 15]), w1[($r - 7) & 15]),
+                    _mm512_add_epi32(sig0(w1[($r - 15) & 15]), w1[$r & 15]),
+                );
+                #[allow(unused_assignments)]
+                if $r < 62 {
+                    w0[$r & 15] = nw0;
+                    w1[$r & 15] = nw1;
+                }
+                (nw0, nw1)
+            };
+            let kr = _mm512_set1_epi32(SHA256_K[$r] as i32);
+            round32_pair!(
+                $a0, $b0, $c0, $d0, $e0, $f0, $g0, $h0,
+                $a1, $b1, $c1, $d1, $e1, $f1, $g1, $h1,
+                _mm512_add_epi32(wr0, kr),
+                _mm512_add_epi32(wr1, kr)
+            );
+        }};
+    }
+
+    macro_rules! rounds8_32_sched {
+        ($base:expr) => {{
+            round32_sched!(a0, b0, c0, d0, e0, f0, g0, h0, a1, b1, c1, d1, e1, f1, g1, h1, $base);
+            round32_sched!(h0, a0, b0, c0, d0, e0, f0, g0, h1, a1, b1, c1, d1, e1, f1, g1, $base + 1);
+            round32_sched!(g0, h0, a0, b0, c0, d0, e0, f0, g1, h1, a1, b1, c1, d1, e1, f1, $base + 2);
+            round32_sched!(f0, g0, h0, a0, b0, c0, d0, e0, f1, g1, h1, a1, b1, c1, d1, e1, $base + 3);
+            round32_sched!(e0, f0, g0, h0, a0, b0, c0, d0, e1, f1, g1, h1, a1, b1, c1, d1, $base + 4);
+            round32_sched!(d0, e0, f0, g0, h0, a0, b0, c0, d1, e1, f1, g1, h1, a1, b1, c1, $base + 5);
+            round32_sched!(c0, d0, e0, f0, g0, h0, a0, b0, c1, d1, e1, f1, g1, h1, a1, b1, $base + 6);
+            round32_sched!(b0, c0, d0, e0, f0, g0, h0, a0, b1, c1, d1, e1, f1, g1, h1, a1, $base + 7);
+        }};
+    }
+
+    rounds8_32_sched!(16);
+    rounds8_32_sched!(24);
+    rounds8_32_sched!(32);
+    rounds8_32_sched!(40);
+    rounds8_32_sched!(48);
+    rounds8_32_sched!(56);
+
+    let iv0 = _mm512_set1_epi32(SHA256_IV[0] as i32);
+    let iv1 = _mm512_set1_epi32(SHA256_IV[1] as i32);
+    let iv2 = _mm512_set1_epi32(SHA256_IV[2] as i32);
+    let iv3 = _mm512_set1_epi32(SHA256_IV[3] as i32);
+    let iv4 = _mm512_set1_epi32(SHA256_IV[4] as i32);
+    let iv5 = _mm512_set1_epi32(SHA256_IV[5] as i32);
+    let iv6 = _mm512_set1_epi32(SHA256_IV[6] as i32);
+    let iv7 = _mm512_set1_epi32(SHA256_IV[7] as i32);
+
+    let mid0 = [
+        _mm512_add_epi32(iv0, a0),
+        _mm512_add_epi32(iv1, b0),
+        _mm512_add_epi32(iv2, c0),
+        _mm512_add_epi32(iv3, d0),
+        _mm512_add_epi32(iv4, e0),
+        _mm512_add_epi32(iv5, f0),
+        _mm512_add_epi32(iv6, g0),
+        _mm512_add_epi32(iv7, h0),
+    ];
+    let mid1 = [
+        _mm512_add_epi32(iv0, a1),
+        _mm512_add_epi32(iv1, b1),
+        _mm512_add_epi32(iv2, c1),
+        _mm512_add_epi32(iv3, d1),
+        _mm512_add_epi32(iv4, e1),
+        _mm512_add_epi32(iv5, f1),
+        _mm512_add_epi32(iv6, g1),
+        _mm512_add_epi32(iv7, h1),
+    ];
+
+    // ── Block 1: 2-way interleaved (16 state ZMMs, 0 schedule registers) ──
+    [a0, b0, c0, d0, e0, f0, g0, h0] = mid0;
+    [a1, b1, c1, d1, e1, f1, g1, h1] = mid1;
+
+    macro_rules! round32_wk {
+        (
+            $a0:ident, $b0:ident, $c0:ident, $d0:ident, $e0:ident, $f0:ident, $g0:ident, $h0:ident,
+            $a1:ident, $b1:ident, $c1:ident, $d1:ident, $e1:ident, $f1:ident, $g1:ident, $h1:ident,
+            $r:expr
+        ) => {{
+            let wk = _mm512_set1_epi32(TYPED_SIGNER_W1_K[$r] as i32);
+            round32_pair!(
+                $a0, $b0, $c0, $d0, $e0, $f0, $g0, $h0,
+                $a1, $b1, $c1, $d1, $e1, $f1, $g1, $h1,
+                wk, wk
+            );
+        }};
+    }
+
+    for base in (0..64).step_by(8) {
+        round32_wk!(a0, b0, c0, d0, e0, f0, g0, h0, a1, b1, c1, d1, e1, f1, g1, h1, base);
+        round32_wk!(h0, a0, b0, c0, d0, e0, f0, g0, h1, a1, b1, c1, d1, e1, f1, g1, base + 1);
+        round32_wk!(g0, h0, a0, b0, c0, d0, e0, f0, g1, h1, a1, b1, c1, d1, e1, f1, base + 2);
+        round32_wk!(f0, g0, h0, a0, b0, c0, d0, e0, f1, g1, h1, a1, b1, c1, d1, e1, base + 3);
+        round32_wk!(e0, f0, g0, h0, a0, b0, c0, d0, e1, f1, g1, h1, a1, b1, c1, d1, base + 4);
+        round32_wk!(d0, e0, f0, g0, h0, a0, b0, c0, d1, e1, f1, g1, h1, a1, b1, c1, base + 5);
+        round32_wk!(c0, d0, e0, f0, g0, h0, a0, b0, c1, d1, e1, f1, g1, h1, a1, b1, base + 6);
+        round32_wk!(b0, c0, d0, e0, f0, g0, h0, a0, b1, c1, d1, e1, f1, g1, h1, a1, base + 7);
+    }
+
+    (
+        [
+            _mm512_add_epi32(mid0[0], a0),
+            _mm512_add_epi32(mid0[1], b0),
+            _mm512_add_epi32(mid0[2], c0),
+            _mm512_add_epi32(mid0[3], d0),
+            _mm512_add_epi32(mid0[4], e0),
+            _mm512_add_epi32(mid0[5], f0),
+            _mm512_add_epi32(mid0[6], g0),
+            _mm512_add_epi32(mid0[7], h0),
+        ],
+        [
+            _mm512_add_epi32(mid1[0], a1),
+            _mm512_add_epi32(mid1[1], b1),
+            _mm512_add_epi32(mid1[2], c1),
+            _mm512_add_epi32(mid1[3], d1),
+            _mm512_add_epi32(mid1[4], e1),
+            _mm512_add_epi32(mid1[5], f1),
+            _mm512_add_epi32(mid1[6], g1),
+            _mm512_add_epi32(mid1[7], h1),
+        ],
+    )
 }
 
 /// Transpose 8 × `__m512i` big-endian SHA-256 digest words into 16 contiguous
@@ -2063,8 +3039,21 @@ static BUMPS_CANON_PAIR: Aligned16 = Aligned16([
 
 // ─── 7. Worker Entry Points ─────────────────────────────────────────────────
 
+/// Fast SIMD pre-filter over 16 lanes of SHA-256 first word `w0` against `(lo, span)` ranges.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
+#[inline]
+unsafe fn prefix_u32_filter_mask_16x(w0: __m512i, ranges: &[(u32, u32)]) -> u16 {
+    let mut hit: u16 = 0;
+    for &(lo, span) in ranges {
+        let diff = _mm512_sub_epi32(w0, _mm512_set1_epi32(lo as i32));
+        hit |= _mm512_cmple_epu32_mask(diff, _mm512_set1_epi32(span as i32));
+    }
+    hit
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
 pub unsafe fn grind_vanity_worker<FActive, FStop, FAttempts, FMatch>(
     targets: &MatchTargets,
     mode: BumpMode,
@@ -2079,14 +3068,17 @@ pub unsafe fn grind_vanity_worker<FActive, FStop, FAttempts, FMatch>(
     FMatch: FnMut(&[u8; 32], u8, &[u8; 32], u64),
 {
     let mut rng = StdRng::from_entropy();
-    let mut seeds = [[0u8; 32]; 8];
+    let mut seeds0 = [[0u8; 32]; 8];
+    let mut seeds1 = [[0u8; 32]; 8];
     let mut addrs = [[0u8; 32]; 16];
-    let per_batch: u64 = if mode == BumpMode::Any { 8 * 256 } else { 8 };
+    let mut filter_buf = [(0u32, 0u32); 32];
+    let per_batch: u64 = if mode == BumpMode::Any { 16 * 256 } else { 16 };
     let flush_threshold: u64 = if mode == BumpMode::Any { 4096 } else { 32 };
     let mut local_attempts = 0u64;
 
     let bumps_desc_init = _mm512_load_si512(BUMPS_DESC_16.0.as_ptr() as *const __m512i);
     let bumps_step16 = _mm512_set1_epi32(16 << 16);
+    let bumps_step32 = _mm512_set1_epi32(32 << 16);
     let bumps_canon = _mm512_load_si512(BUMPS_CANON_PAIR.0.as_ptr() as *const __m512i);
 
     while !should_stop() {
@@ -2094,65 +3086,123 @@ pub unsafe fn grind_vanity_worker<FActive, FStop, FAttempts, FMatch>(
         if active == 0 {
             break;
         }
-        for s in seeds.iter_mut() {
+        let u32_filter_len = targets.fill_active_u32_filter(active, &mut filter_buf);
+
+        for s in seeds0.iter_mut() {
             rng.fill_bytes(s);
         }
-        let pk_hashes = keygen_pk_hash_8x(&seeds);
+        for s in seeds1.iter_mut() {
+            rng.fill_bytes(s);
+        }
+        let (pk_hashes0, pk_hashes1) = keygen_pk_hash_16x(&seeds0, &seeds1);
 
-        if mode == BumpMode::Any {
-            for k in 0..8 {
-                let hk = HoistedKey::new(&pk_hashes[k]);
-                let batch = HoistedBatch16::from_single(&hk);
-                let mut bumps = bumps_desc_init;
-                for grp in 0..16 {
-                    let base_bump = 255usize - grp * 16;
-                    let words = sha256_16way_typed_signer(&batch, bumps);
-                    transpose_sha256_16x_to_addrs(words, &mut addrs);
-                    for slot in 0..16 {
-                        let mask = targets.match_mask_active(&addrs[slot], active);
-                        if mask != 0 {
-                            let lane = TRANSPOSE16_SLOT_TO_LANE[slot];
-                            let bump = (base_bump - lane) as u8;
-                            if let Some(verified) = verify_bump(&pk_hashes[k], bump, mode) {
-                                on_match(&seeds[k], bump, &verified, mask);
+        for half in 0..2 {
+            let (seeds, pk_hashes) = if half == 0 {
+                (&seeds0, &pk_hashes0)
+            } else {
+                (&seeds1, &pk_hashes1)
+            };
+
+            if mode == BumpMode::Any {
+                macro_rules! check_any_16 {
+                    ($words:expr, $base_bump:expr, $k:expr) => {{
+                        let check_mask: u16 = match u32_filter_len {
+                            Some(nf) => prefix_u32_filter_mask_16x($words[0], &filter_buf[..nf]),
+                            None => 0xFFFF,
+                        };
+                        if check_mask != 0 {
+                            transpose_sha256_16x_to_addrs($words, &mut addrs);
+                            for slot in 0..16 {
+                                let lane = TRANSPOSE16_SLOT_TO_LANE[slot];
+                                if (check_mask >> lane) & 1 == 0 {
+                                    continue;
+                                }
+                                let mask = targets.match_mask_active(&addrs[slot], active);
+                                if mask != 0 {
+                                    let bump = ($base_bump - lane) as u8;
+                                    if let Some(verified) =
+                                        verify_bump(&pk_hashes[$k], bump, mode)
+                                    {
+                                        on_match(&seeds[$k], bump, &verified, mask);
+                                    }
+                                }
                             }
                         }
-                    }
-                    bumps = _mm512_sub_epi32(bumps, bumps_step16);
+                    }};
                 }
-            }
-        } else {
-            // BumpMode::Canonical: 2 keys × top 8 bumps (255..=248) per 16-way SHA-256 call.
-            for pair in 0..4 {
-                let k0 = pair * 2;
-                let k1 = k0 + 1;
-                let hk0 = HoistedKey::new(&pk_hashes[k0]);
-                let hk1 = HoistedKey::new(&pk_hashes[k1]);
-                let batch = HoistedBatch16::from_pair(&hk0, &hk1);
-                let words = sha256_16way_typed_signer(&batch, bumps_canon);
-                transpose_sha256_16x_to_addrs(words, &mut addrs);
 
-                let mut k0_done = false;
-                let mut k1_done = false;
-                for slot in 0..16 {
-                    let lane = TRANSPOSE16_SLOT_TO_LANE[slot];
-                    let is_second = lane >= 8;
-                    if (is_second && k1_done) || (!is_second && k0_done) {
-                        continue;
+                for k in 0..8 {
+                    let hk = HoistedKey::new(&pk_hashes[k]);
+                    let batch = HoistedBatch16::from_single(&hk);
+                    let mut bumps0 = bumps_desc_init;
+                    let mut bumps1 = _mm512_sub_epi32(bumps_desc_init, bumps_step16);
+                    for grp in 0..8 {
+                        let base0 = 255usize - grp * 32;
+                        let base1 = base0 - 16;
+                        let (words0, words1) =
+                            sha256_32way_typed_signer(&batch, bumps0, &batch, bumps1);
+                        check_any_16!(words0, base0, k);
+                        check_any_16!(words1, base1, k);
+                        bumps0 = _mm512_sub_epi32(bumps0, bumps_step32);
+                        bumps1 = _mm512_sub_epi32(bumps1, bumps_step32);
                     }
-                    let mask = targets.match_mask_active(&addrs[slot], active);
-                    if mask != 0 {
-                        let key_idx = if is_second { k1 } else { k0 };
-                        let bump = (255 - (lane & 7)) as u8;
-                        if let Some(verified) = verify_bump(&pk_hashes[key_idx], bump, mode) {
-                            on_match(&seeds[key_idx], bump, &verified, mask);
-                            if is_second {
-                                k1_done = true;
-                            } else {
-                                k0_done = true;
+                }
+            } else {
+                // BumpMode::Canonical: 2 pairs (4 keys × 8 bumps = 32 bumps) per 32-way call.
+                macro_rules! check_canon_16 {
+                    ($words:expr, $k0:expr, $k1:expr) => {{
+                        let check_mask: u16 = match u32_filter_len {
+                            Some(nf) => prefix_u32_filter_mask_16x($words[0], &filter_buf[..nf]),
+                            None => 0xFFFF,
+                        };
+                        if check_mask != 0 {
+                            transpose_sha256_16x_to_addrs($words, &mut addrs);
+                            let mut k0_done = false;
+                            let mut k1_done = false;
+                            for slot in 0..16 {
+                                let lane = TRANSPOSE16_SLOT_TO_LANE[slot];
+                                if (check_mask >> lane) & 1 == 0 {
+                                    continue;
+                                }
+                                let is_second = lane >= 8;
+                                if (is_second && k1_done) || (!is_second && k0_done) {
+                                    continue;
+                                }
+                                let mask = targets.match_mask_active(&addrs[slot], active);
+                                if mask != 0 {
+                                    let key_idx = if is_second { $k1 } else { $k0 };
+                                    let bump = (255 - (lane & 7)) as u8;
+                                    if let Some(verified) =
+                                        verify_bump(&pk_hashes[key_idx], bump, mode)
+                                    {
+                                        on_match(&seeds[key_idx], bump, &verified, mask);
+                                        if is_second {
+                                            k1_done = true;
+                                        } else {
+                                            k0_done = true;
+                                        }
+                                    }
+                                }
                             }
                         }
-                    }
+                    }};
+                }
+
+                for quad in 0..2 {
+                    let k0 = quad * 4;
+                    let k1 = k0 + 1;
+                    let k2 = k0 + 2;
+                    let k3 = k0 + 3;
+                    let hk0 = HoistedKey::new(&pk_hashes[k0]);
+                    let hk1 = HoistedKey::new(&pk_hashes[k1]);
+                    let hk2 = HoistedKey::new(&pk_hashes[k2]);
+                    let hk3 = HoistedKey::new(&pk_hashes[k3]);
+                    let batch0 = HoistedBatch16::from_pair(&hk0, &hk1);
+                    let batch1 = HoistedBatch16::from_pair(&hk2, &hk3);
+                    let (words0, words1) =
+                        sha256_32way_typed_signer(&batch0, bumps_canon, &batch1, bumps_canon);
+                    check_canon_16!(words0, k0, k1);
+                    check_canon_16!(words1, k2, k3);
                 }
             }
         }
@@ -2170,7 +3220,7 @@ pub unsafe fn grind_vanity_worker<FActive, FStop, FAttempts, FMatch>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,popcnt")]
 pub unsafe fn grind_doppler_worker<FStop, FAttempts, FMatch>(
     segments: u32,
     mode: BumpMode,
@@ -2183,70 +3233,106 @@ pub unsafe fn grind_doppler_worker<FStop, FAttempts, FMatch>(
     FMatch: FnMut(&[u8; 32], u8, &[u8; 32]),
 {
     let mut rng = StdRng::from_entropy();
-    let mut seeds = [[0u8; 32]; 8];
-    let per_batch: u64 = if mode == BumpMode::Any { 8 * 256 } else { 8 };
+    let mut seeds0 = [[0u8; 32]; 8];
+    let mut seeds1 = [[0u8; 32]; 8];
+    let per_batch: u64 = if mode == BumpMode::Any { 16 * 256 } else { 16 };
     let flush_threshold: u64 = if mode == BumpMode::Any { 4096 } else { 32 };
     let mut local_attempts = 0u64;
 
     let bumps_desc_init = _mm512_load_si512(BUMPS_DESC_16.0.as_ptr() as *const __m512i);
     let bumps_step16 = _mm512_set1_epi32(16 << 16);
+    let bumps_step32 = _mm512_set1_epi32(32 << 16);
     let bumps_canon = _mm512_load_si512(BUMPS_CANON_PAIR.0.as_ptr() as *const __m512i);
 
     while !should_stop() {
-        for s in seeds.iter_mut() {
+        for s in seeds0.iter_mut() {
             rng.fill_bytes(s);
         }
-        let pk_hashes = keygen_pk_hash_8x(&seeds);
+        for s in seeds1.iter_mut() {
+            rng.fill_bytes(s);
+        }
+        let (pk_hashes0, pk_hashes1) = keygen_pk_hash_16x(&seeds0, &seeds1);
 
-        if mode == BumpMode::Any {
-            for k in 0..8 {
-                let hk = HoistedKey::new(&pk_hashes[k]);
-                let batch = HoistedBatch16::from_single(&hk);
-                let mut bumps = bumps_desc_init;
-                for grp in 0..16 {
-                    let base_bump = 255usize - grp * 16;
-                    let words = sha256_16way_typed_signer(&batch, bumps);
-                    let mut hit_mask = doppler_match_mask_16x(&words, segments);
-                    while hit_mask != 0 {
-                        let lane = hit_mask.trailing_zeros() as usize;
-                        hit_mask &= hit_mask - 1;
-                        let bump = (base_bump - lane) as u8;
-                        if let Some(verified) = verify_bump(&pk_hashes[k], bump, mode) {
-                            on_match(&seeds[k], bump, &verified);
+        for half in 0..2 {
+            let (seeds, pk_hashes) = if half == 0 {
+                (&seeds0, &pk_hashes0)
+            } else {
+                (&seeds1, &pk_hashes1)
+            };
+
+            if mode == BumpMode::Any {
+                macro_rules! check_doppler_any_16 {
+                    ($words:expr, $base_bump:expr, $k:expr) => {{
+                        let mut hit_mask = doppler_match_mask_16x(&$words, segments);
+                        while hit_mask != 0 {
+                            let lane = hit_mask.trailing_zeros() as usize;
+                            hit_mask &= hit_mask - 1;
+                            let bump = ($base_bump - lane) as u8;
+                            if let Some(verified) = verify_bump(&pk_hashes[$k], bump, mode) {
+                                on_match(&seeds[$k], bump, &verified);
+                            }
                         }
-                    }
-                    bumps = _mm512_sub_epi32(bumps, bumps_step16);
+                    }};
                 }
-            }
-        } else {
-            for pair in 0..4 {
-                let k0 = pair * 2;
-                let k1 = k0 + 1;
-                let hk0 = HoistedKey::new(&pk_hashes[k0]);
-                let hk1 = HoistedKey::new(&pk_hashes[k1]);
-                let batch = HoistedBatch16::from_pair(&hk0, &hk1);
-                let words = sha256_16way_typed_signer(&batch, bumps_canon);
-                let mut hit_mask = doppler_match_mask_16x(&words, segments);
 
-                let mut k0_done = false;
-                let mut k1_done = false;
-                while hit_mask != 0 {
-                    let lane = hit_mask.trailing_zeros() as usize;
-                    hit_mask &= hit_mask - 1;
-                    let is_second = lane >= 8;
-                    if (is_second && k1_done) || (!is_second && k0_done) {
-                        continue;
+                for k in 0..8 {
+                    let hk = HoistedKey::new(&pk_hashes[k]);
+                    let batch = HoistedBatch16::from_single(&hk);
+                    let mut bumps0 = bumps_desc_init;
+                    let mut bumps1 = _mm512_sub_epi32(bumps_desc_init, bumps_step16);
+                    for grp in 0..8 {
+                        let base0 = 255usize - grp * 32;
+                        let base1 = base0 - 16;
+                        let (words0, words1) =
+                            sha256_32way_typed_signer(&batch, bumps0, &batch, bumps1);
+                        check_doppler_any_16!(words0, base0, k);
+                        check_doppler_any_16!(words1, base1, k);
+                        bumps0 = _mm512_sub_epi32(bumps0, bumps_step32);
+                        bumps1 = _mm512_sub_epi32(bumps1, bumps_step32);
                     }
-                    let key_idx = if is_second { k1 } else { k0 };
-                    let bump = (255 - (lane & 7)) as u8;
-                    if let Some(verified) = verify_bump(&pk_hashes[key_idx], bump, mode) {
-                        on_match(&seeds[key_idx], bump, &verified);
-                        if is_second {
-                            k1_done = true;
-                        } else {
-                            k0_done = true;
+                }
+            } else {
+                macro_rules! check_doppler_canon_16 {
+                    ($words:expr, $k0:expr, $k1:expr) => {{
+                        let mut hit_mask = doppler_match_mask_16x(&$words, segments);
+                        let mut k0_done = false;
+                        let mut k1_done = false;
+                        while hit_mask != 0 {
+                            let lane = hit_mask.trailing_zeros() as usize;
+                            hit_mask &= hit_mask - 1;
+                            let is_second = lane >= 8;
+                            if (is_second && k1_done) || (!is_second && k0_done) {
+                                continue;
+                            }
+                            let key_idx = if is_second { $k1 } else { $k0 };
+                            let bump = (255 - (lane & 7)) as u8;
+                            if let Some(verified) = verify_bump(&pk_hashes[key_idx], bump, mode) {
+                                on_match(&seeds[key_idx], bump, &verified);
+                                if is_second {
+                                    k1_done = true;
+                                } else {
+                                    k0_done = true;
+                                }
+                            }
                         }
-                    }
+                    }};
+                }
+
+                for quad in 0..2 {
+                    let k0 = quad * 4;
+                    let k1 = k0 + 1;
+                    let k2 = k0 + 2;
+                    let k3 = k0 + 3;
+                    let hk0 = HoistedKey::new(&pk_hashes[k0]);
+                    let hk1 = HoistedKey::new(&pk_hashes[k1]);
+                    let hk2 = HoistedKey::new(&pk_hashes[k2]);
+                    let hk3 = HoistedKey::new(&pk_hashes[k3]);
+                    let batch0 = HoistedBatch16::from_pair(&hk0, &hk1);
+                    let batch1 = HoistedBatch16::from_pair(&hk2, &hk3);
+                    let (words0, words1) =
+                        sha256_32way_typed_signer(&batch0, bumps_canon, &batch1, bumps_canon);
+                    check_doppler_canon_16!(words0, k0, k1);
+                    check_doppler_canon_16!(words1, k2, k3);
                 }
             }
         }
@@ -2952,14 +4038,24 @@ mod tests {
             );
         }
 
-        // Diff-test all 8 lanes against scalar reference
+        // Diff-test all 8 lanes against scalar reference (and all 3 SHA-256 paths)
+        let pk_hashes_avx = unsafe { sha256_pk_hash_8x(&pks) };
+        let (pk_hashes_16_a, pk_hashes_16_b) = unsafe { sha256_pk_hash_16x(&pks, &pks) };
+        let pk_hashes_shani = if has_sha_ni() {
+            Some(unsafe { sha256_pk_hash_8x_shani(&pks) })
+        } else {
+            None
+        };
         for i in 0..8 {
             assert_eq!(pks[i], scalar::keygen_pk(&seeds[i]), "lane {i} pk diff");
-            assert_eq!(
-                pk_hashes[i],
-                scalar::keygen_pk_hash(&seeds[i]),
-                "lane {i} pk_hash diff"
-            );
+            let exp = scalar::keygen_pk_hash(&seeds[i]);
+            assert_eq!(pk_hashes[i], exp, "lane {i} pk_hash diff");
+            assert_eq!(pk_hashes_avx[i], exp, "lane {i} pk_hash_avx diff");
+            assert_eq!(pk_hashes_16_a[i], exp, "lane {i} pk_hash_16x_a diff");
+            assert_eq!(pk_hashes_16_b[i], exp, "lane {i} pk_hash_16x_b diff");
+            if let Some(ref hs) = pk_hashes_shani {
+                assert_eq!(hs[i], exp, "lane {i} pk_hash_shani diff");
+            }
         }
     }
 
@@ -3014,6 +4110,426 @@ mod tests {
                     "pair mode lane {lane} bump {bump}"
                 );
             }
+
+            // Test 32-way interleaved Block 1 mode across all 256 bumps
+            let mut bumps0 = _mm512_load_si512(BUMPS_DESC_16.0.as_ptr() as *const __m512i);
+            let mut bumps1 = _mm512_sub_epi32(bumps0, step);
+            let step32 = _mm512_set1_epi32(32 << 16);
+            for grp in 0..8 {
+                let base0 = 255usize - grp * 32;
+                let base1 = base0 - 16;
+                let (w0, w1) = sha256_32way_typed_signer(&batch, bumps0, &batch, bumps1);
+                transpose_sha256_16x_to_addrs(w0, &mut addrs);
+                for slot in 0..16 {
+                    let lane = TRANSPOSE16_SLOT_TO_LANE[slot];
+                    let bump = (base0 - lane) as u8;
+                    assert_eq!(addrs[slot], derive_address_raw(&pk_hash0, bump), "32w w0 bump {bump}");
+                }
+                transpose_sha256_16x_to_addrs(w1, &mut addrs);
+                for slot in 0..16 {
+                    let lane = TRANSPOSE16_SLOT_TO_LANE[slot];
+                    let bump = (base1 - lane) as u8;
+                    assert_eq!(addrs[slot], derive_address_raw(&pk_hash0, bump), "32w w1 bump {bump}");
+                }
+                bumps0 = _mm512_sub_epi32(bumps0, step32);
+                bumps1 = _mm512_sub_epi32(bumps1, step32);
+            }
         }
+    }
+
+    #[test]
+    fn avx512_worker_vanity_and_doppler_verified() {
+        if !available() {
+            return;
+        }
+        use crate::mldsa44::params::is_off_curve;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let targets = MatchTargets::new(&[("a", "")], false);
+        for mode in [BumpMode::Any, BumpMode::Canonical] {
+            let stop = AtomicBool::new(false);
+            let attempts = AtomicU64::new(0);
+            let mut found: Option<([u8; 32], u8, [u8; 32], u64)> = None;
+            unsafe {
+                grind_vanity_worker(
+                    &targets,
+                    mode,
+                    || 1u64,
+                    || stop.load(Ordering::Relaxed),
+                    |n| {
+                        attempts.fetch_add(n, Ordering::Relaxed);
+                    },
+                    |seed, bump, addr, mask| {
+                        if found.is_none() {
+                            found = Some((*seed, bump, *addr, mask));
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                    },
+                );
+            }
+            let (seed, bump, addr, mask) = found.expect("must find prefix 'a' match");
+            assert_eq!(mask, 1);
+            assert!(is_off_curve(&addr));
+            let pk_hash = scalar::keygen_pk_hash(&seed);
+            assert_eq!(verify_bump(&pk_hash, bump, mode), Some(addr));
+            assert_ne!(targets.match_mask_active(&addr, 1), 0);
+        }
+    }
+
+    #[test]
+    fn bench_avx512_throughput() {
+        if !available() {
+            return;
+        }
+        use rayon::prelude::*;
+        use std::hint::black_box;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::time::Instant;
+
+        let mut seeds = [[0u8; 32]; 8];
+        for i in 0..4 {
+            seeds[i] = NIST_ACVP_KATS[i].0;
+            seeds[i + 4] = NIST_ACVP_KATS[i].0;
+            seeds[i + 4][0] ^= 0x5A;
+        }
+
+        // ── Micro-benchmarks ──
+        let n_micro = 50_000usize;
+        let mut st = unsafe { [_mm512_setzero_si512(); 25] };
+        let t = Instant::now();
+        for _ in 0..n_micro {
+            unsafe { keccak_f1600_x8(black_box(&mut st)) };
+        }
+        let ns_keccak_x8 = t.elapsed().as_nanos() as f64 / n_micro as f64;
+
+        let rho_prime = [0x1122_3344_5566_7788u64; 8];
+        let mut s_polys = [[0i32; N + 16]; 8];
+        let n_exp = 20_000usize;
+        let t = Instant::now();
+        for _ in 0..n_exp {
+            unsafe { expand_s_x8(black_box(&rho_prime), black_box(&mut s_polys)) };
+        }
+        let ns_expand_s = t.elapsed().as_nanos() as f64 / n_exp as f64;
+
+        let rho = [0x99aa_bbcc_ddee_ff01u64; 4];
+        let mut a_2rows = [[0i32; N + 16]; 8];
+        let t = Instant::now();
+        for _ in 0..n_exp {
+            unsafe { expand_a_2rows_x8(black_box(&rho), 0, black_box(&mut a_2rows)) };
+        }
+        let ns_expand_a2 = t.elapsed().as_nanos() as f64 / n_exp as f64;
+
+        let mut poly = [1i32; N];
+        let t = Instant::now();
+        for _ in 0..n_micro {
+            unsafe { ntt_avx512(black_box(&mut poly)) };
+        }
+        let ns_ntt = t.elapsed().as_nanos() as f64 / n_micro as f64;
+
+        let t = Instant::now();
+        for _ in 0..n_micro {
+            unsafe { intt_avx512(black_box(&mut poly)) };
+        }
+        let ns_intt = t.elapsed().as_nanos() as f64 / n_micro as f64;
+
+        let s1_hat = [[1i32; N + 16]; L];
+        let a_row: &[[i32; N + 16]; L] = (&a_2rows[0..L]).try_into().unwrap();
+        let mut t_row = [0i32; N];
+        let t = Instant::now();
+        for _ in 0..n_micro {
+            unsafe {
+                pointwise_mac4_reduce(
+                    black_box(a_row),
+                    black_box(&s1_hat),
+                    black_box(&mut t_row),
+                );
+            }
+        }
+        let ns_mac4 = t.elapsed().as_nanos() as f64 / n_micro as f64;
+
+        let mut packed = [0u8; 320];
+        let t = Instant::now();
+        for _ in 0..n_micro {
+            unsafe {
+                add_s2_round_pack_t1_avx512(
+                    black_box(&t_row),
+                    black_box(&s_polys[0]),
+                    black_box(&mut packed),
+                );
+            }
+        }
+        let ns_pack = t.elapsed().as_nanos() as f64 / n_micro as f64;
+
+        // pk_hash: 8-way AVX-512VL vs 2-way SHA-NI
+        let pks = unsafe { keygen_pk_8x(&seeds) };
+        let n_pk = 10_000usize;
+        let mut sink = 0u8;
+        let t = Instant::now();
+        for _ in 0..n_pk {
+            let h = unsafe { sha256_pk_hash_8x(black_box(&pks)) };
+            sink ^= h[0][0];
+        }
+        let ns_pkhash_8x_avx = t.elapsed().as_nanos() as f64 / n_pk as f64;
+
+        let ns_pkhash_8x_shani = if has_sha_ni() {
+            let t = Instant::now();
+            for _ in 0..n_pk {
+                let h = unsafe { sha256_pk_hash_8x_shani(black_box(&pks)) };
+                sink ^= h[0][0];
+            }
+            t.elapsed().as_nanos() as f64 / n_pk as f64
+        } else {
+            0.0
+        };
+
+        let t = Instant::now();
+        for _ in 0..(n_pk / 2) {
+            let (h0, h1) = unsafe { sha256_pk_hash_16x(black_box(&pks), black_box(&pks)) };
+            sink ^= h0[0][0] ^ h1[0][0];
+        }
+        let ns_pkhash_16x = t.elapsed().as_nanos() as f64 / (n_pk / 2) as f64;
+
+        // 256-bump sweep: 16-way vs 32-way AVX-512 (hash only, filtered vanity, doppler)
+        let pk_hash = NIST_ACVP_KATS[0].1;
+        let targets = MatchTargets::new(&[("zzzzzzzz", "")], false);
+        let mut filter_buf = [(0u32, 0u32); 32];
+        let nf = targets.fill_active_u32_filter(1, &mut filter_buf).unwrap();
+        let n_sw = 10_000usize;
+
+        let t = Instant::now();
+        for _ in 0..n_sw {
+            unsafe {
+                let hk = HoistedKey::new(black_box(&pk_hash));
+                let batch = HoistedBatch16::from_single(&hk);
+                let mut bumps = _mm512_load_si512(BUMPS_DESC_16.0.as_ptr() as *const __m512i);
+                let step = _mm512_set1_epi32(16 << 16);
+                for _ in 0..16 {
+                    let words = sha256_16way_typed_signer(&batch, bumps);
+                    black_box(&words);
+                    bumps = _mm512_sub_epi32(bumps, step);
+                }
+            }
+        }
+        let ns_sweep_16w = t.elapsed().as_nanos() as f64 / n_sw as f64;
+
+        let t = Instant::now();
+        for _ in 0..n_sw {
+            unsafe {
+                let hk = HoistedKey::new(black_box(&pk_hash));
+                let batch = HoistedBatch16::from_single(&hk);
+                let mut bumps0 = _mm512_load_si512(BUMPS_DESC_16.0.as_ptr() as *const __m512i);
+                let step16 = _mm512_set1_epi32(16 << 16);
+                let step32 = _mm512_set1_epi32(32 << 16);
+                let mut bumps1 = _mm512_sub_epi32(bumps0, step16);
+                for _ in 0..8 {
+                    let (w0, w1) = sha256_32way_typed_signer(&batch, bumps0, &batch, bumps1);
+                    let m0 = prefix_u32_filter_mask_16x(w0[0], &filter_buf[..nf]);
+                    let m1 = prefix_u32_filter_mask_16x(w1[0], &filter_buf[..nf]);
+                    if (m0 | m1) != 0 {
+                        sink ^= 1;
+                    }
+                    bumps0 = _mm512_sub_epi32(bumps0, step32);
+                    bumps1 = _mm512_sub_epi32(bumps1, step32);
+                }
+            }
+        }
+        let ns_sweep_32w_vanity = t.elapsed().as_nanos() as f64 / n_sw as f64;
+
+        let t = Instant::now();
+        for _ in 0..n_sw {
+            unsafe {
+                let hk = HoistedKey::new(black_box(&pk_hash));
+                let batch = HoistedBatch16::from_single(&hk);
+                let mut bumps0 = _mm512_load_si512(BUMPS_DESC_16.0.as_ptr() as *const __m512i);
+                let step16 = _mm512_set1_epi32(16 << 16);
+                let step32 = _mm512_set1_epi32(32 << 16);
+                let mut bumps1 = _mm512_sub_epi32(bumps0, step16);
+                for _ in 0..8 {
+                    let (w0, w1) = sha256_32way_typed_signer(&batch, bumps0, &batch, bumps1);
+                    let m = doppler_match_mask_16x(&w0, 1) | doppler_match_mask_16x(&w1, 1);
+                    if m != 0 {
+                        sink ^= m as u8;
+                    }
+                    bumps0 = _mm512_sub_epi32(bumps0, step32);
+                    bumps1 = _mm512_sub_epi32(bumps1, step32);
+                }
+            }
+        }
+        let ns_sweep_32w_doppler = t.elapsed().as_nanos() as f64 / n_sw as f64;
+
+        // ── End-to-end 1-core & multi-core ──
+        let batches_kg = 1_000usize; // 16,000 keys (16 keys/batch)
+        let t = Instant::now();
+        for _ in 0..batches_kg {
+            let (h0, h1) = unsafe { keygen_pk_hash_16x(black_box(&seeds), black_box(&seeds)) };
+            sink ^= h0[0][0] ^ h1[0][0];
+        }
+        let dt_kg = t.elapsed().as_secs_f64();
+        let kg_1c = (batches_kg * 16) as f64 / dt_kg;
+
+        let done_can = AtomicU64::new(0);
+        let t = Instant::now();
+        unsafe {
+            grind_vanity_worker(
+                &targets,
+                BumpMode::Canonical,
+                || 1u64,
+                || done_can.load(Ordering::Relaxed) >= 16_000,
+                |n| {
+                    done_can.fetch_add(n, Ordering::Relaxed);
+                },
+                |_, _, _, _| {},
+            );
+        }
+        let can_1c = done_can.load(Ordering::Relaxed) as f64 / t.elapsed().as_secs_f64();
+
+        let done_any = AtomicU64::new(0);
+        let t = Instant::now();
+        unsafe {
+            grind_vanity_worker(
+                &targets,
+                BumpMode::Any,
+                || 1u64,
+                || done_any.load(Ordering::Relaxed) >= 2_048_000,
+                |n| {
+                    done_any.fetch_add(n, Ordering::Relaxed);
+                },
+                |_, _, _, _| {},
+            );
+        }
+        let any_1c = done_any.load(Ordering::Relaxed) as f64 / t.elapsed().as_secs_f64();
+
+        let done_dop = AtomicU64::new(0);
+        let t = Instant::now();
+        unsafe {
+            grind_doppler_worker(
+                2,
+                BumpMode::Any,
+                || done_dop.load(Ordering::Relaxed) >= 2_048_000,
+                |n| {
+                    done_dop.fetch_add(n, Ordering::Relaxed);
+                },
+                |_, _, _| {},
+            );
+        }
+        let dop_1c = done_dop.load(Ordering::Relaxed) as f64 / t.elapsed().as_secs_f64();
+
+        // Multi-core (all threads)
+        let nthreads = rayon::current_num_threads();
+        let total_mc_can = AtomicU64::new(0);
+        let stop_mc = AtomicBool::new(false);
+        let t = Instant::now();
+        (0..nthreads).into_par_iter().for_each(|_| {
+            let local_done = AtomicU64::new(0);
+            unsafe {
+                grind_vanity_worker(
+                    &targets,
+                    BumpMode::Canonical,
+                    || 1u64,
+                    || {
+                        local_done.load(Ordering::Relaxed) >= 8_000
+                            || stop_mc.load(Ordering::Relaxed)
+                    },
+                    |n| {
+                        local_done.fetch_add(n, Ordering::Relaxed);
+                        total_mc_can.fetch_add(n, Ordering::Relaxed);
+                    },
+                    |_, _, _, _| {},
+                );
+            }
+        });
+        let can_mc = total_mc_can.load(Ordering::Relaxed) as f64 / t.elapsed().as_secs_f64();
+
+        let total_mc_any = AtomicU64::new(0);
+        let t = Instant::now();
+        (0..nthreads).into_par_iter().for_each(|_| {
+            let local_done = AtomicU64::new(0);
+            unsafe {
+                grind_vanity_worker(
+                    &targets,
+                    BumpMode::Any,
+                    || 1u64,
+                    || local_done.load(Ordering::Relaxed) >= 1_024_000,
+                    |n| {
+                        local_done.fetch_add(n, Ordering::Relaxed);
+                        total_mc_any.fetch_add(n, Ordering::Relaxed);
+                    },
+                    |_, _, _, _| {},
+                );
+            }
+        });
+        let any_mc = total_mc_any.load(Ordering::Relaxed) as f64 / t.elapsed().as_secs_f64();
+
+        println!("\n=== ML-DSA-44 AVX-512 Benchmark (sink={}) ===", sink);
+        println!(
+            "  Micro: keccak_x8={:.1}ns (12.125x/key={:.0}ns)",
+            ns_keccak_x8,
+            ns_keccak_x8 * 12.125
+        );
+        println!(
+            "  Micro: expand_s_x8={:.0}ns, expand_a_2rows_x8={:.0}ns (2x={:.0}ns)",
+            ns_expand_s,
+            ns_expand_a2,
+            ns_expand_a2 * 2.0
+        );
+        println!(
+            "  Micro: NTT={:.1}ns (4x={:.0}ns), INTT={:.1}ns (4x={:.0}ns), MAC4={:.1}ns (4x={:.0}ns), pack={:.1}ns (4x={:.0}ns)",
+            ns_ntt,
+            ns_ntt * 4.0,
+            ns_intt,
+            ns_intt * 4.0,
+            ns_mac4,
+            ns_mac4 * 4.0,
+            ns_pack,
+            ns_pack * 4.0
+        );
+        println!(
+            "  Micro: pk_hash AVX512VL-8x={:.0}ns/k, SHA-NI={:.0}ns/k, AVX512-16x={:.0}ns/k ({:.0}ns/16)",
+            ns_pkhash_8x_avx / 8.0,
+            ns_pkhash_8x_shani / 8.0,
+            ns_pkhash_16x / 16.0,
+            ns_pkhash_16x
+        );
+        println!(
+            "  Micro: 256-bump sweep 16w={:.0}ns ({:.1}ns/b), 32w+filter={:.0}ns ({:.1}ns/b), 32w+doppler={:.0}ns ({:.1}ns/b)",
+            ns_sweep_16w,
+            ns_sweep_16w / 256.0,
+            ns_sweep_32w_vanity,
+            ns_sweep_32w_vanity / 256.0,
+            ns_sweep_32w_doppler,
+            ns_sweep_32w_doppler / 256.0
+        );
+        println!(
+            "  1-core KeyGen+pk_hash: {:>10.0} keygen/s ({:.2} us/key)",
+            kg_1c,
+            1e6 / kg_1c
+        );
+        println!(
+            "  1-core Canonical:      {:>10.0} keygen/s ({:.2} us/key)",
+            can_1c,
+            1e6 / can_1c
+        );
+        println!(
+            "  1-core Any (vanity):   {:>10.0} addr/s ({:.2} M/s)",
+            any_1c,
+            any_1c / 1e6
+        );
+        println!(
+            "  1-core Any (doppler):  {:>10.0} addr/s ({:.2} M/s)",
+            dop_1c,
+            dop_1c / 1e6
+        );
+        println!(
+            "  {}-thr Canonical:      {:>10.0} keygen/s ({:.2} M/s)",
+            nthreads,
+            can_mc,
+            can_mc / 1e6
+        );
+        println!(
+            "  {}-thr Any (vanity):   {:>10.0} addr/s ({:.2} M/s)",
+            nthreads,
+            any_mc,
+            any_mc / 1e6
+        );
     }
 }

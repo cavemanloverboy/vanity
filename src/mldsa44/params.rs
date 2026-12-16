@@ -225,9 +225,9 @@ const fn compute_typed_signer_w1_k() -> [u32; 64] {
 pub const TYPED_SIGNER_W1_K: [u32; 64] = compute_typed_signer_w1_k();
 
 const fn compute_typed_signer_state_r2() -> [u32; 8] {
-    let w0: u32 = u32::from_be_bytes([b't', b'y', b'p', b'e']);
-    let w1: u32 = u32::from_be_bytes([b'd', b'-', b's', b'i']);
-    let w2: u32 = u32::from_be_bytes([b'g', b'n', b'e', b'r']);
+    let w0: u32 = u32::from_be_bytes(*b"type");
+    let w1: u32 = u32::from_be_bytes(*b"d-si");
+    let w2: u32 = u32::from_be_bytes(*b"gner");
     let ws = [w0, w1, w2];
 
     let mut a = SHA256_IV[0];
