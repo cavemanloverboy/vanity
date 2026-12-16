@@ -19,6 +19,20 @@ typedef struct
 #define ROTLEFT(a, b) (((a) << (b)) | ((a) >> (32 - (b))))
 #endif
 
+#ifdef __CUDACC__
+static __device__ __forceinline__ WORD vanity_add_fma(WORD a, WORD b, WORD one)
+{
+#ifdef __CUDA_ARCH__
+    WORD r;
+    asm("mad.lo.u32 %0, %1, %3, %2;" : "=r"(r) : "r"(a), "r"(b), "r"(one));
+    return r;
+#else
+    (void)one;
+    return a + b;
+#endif
+}
+#endif
+
 #ifdef __CUDA_ARCH__
 static __device__ __forceinline__ WORD vanity_rotr32(WORD x, unsigned int n)
 {
@@ -45,6 +59,7 @@ static __device__ __forceinline__ WORD vanity_lop3_xor3(WORD x, WORD y, WORD z)
 #define ROTRIGHT(a, b) vanity_rotr32((a), (b))
 #define CH(x, y, z) vanity_lop3_ch((x), (y), (z))
 #define MAJ(x, y, z) vanity_lop3_maj((x), (y), (z))
+#define XOR3(x, y, z) vanity_lop3_xor3((x), (y), (z))
 #define EP0(x) vanity_lop3_xor3(ROTRIGHT(x, 2), ROTRIGHT(x, 13), ROTRIGHT(x, 22))
 #define EP1(x) vanity_lop3_xor3(ROTRIGHT(x, 6), ROTRIGHT(x, 11), ROTRIGHT(x, 25))
 #define SIG0(x) vanity_lop3_xor3(ROTRIGHT(x, 7), ROTRIGHT(x, 18), ((x) >> 3))
@@ -53,6 +68,7 @@ static __device__ __forceinline__ WORD vanity_lop3_xor3(WORD x, WORD y, WORD z)
 #define ROTRIGHT(a, b) (((a) >> (b)) | ((a) << (32 - (b))))
 #define CH(x, y, z) (((x) & (y)) ^ (~(x) & (z)))
 #define MAJ(x, y, z) (((x) & (y)) ^ ((x) & (z)) ^ ((y) & (z)))
+#define XOR3(x, y, z) ((x) ^ (y) ^ (z))
 #define EP0(x) (ROTRIGHT(x, 2) ^ ROTRIGHT(x, 13) ^ ROTRIGHT(x, 22))
 #define EP1(x) (ROTRIGHT(x, 6) ^ ROTRIGHT(x, 11) ^ ROTRIGHT(x, 25))
 #define SIG0(x) (ROTRIGHT(x, 7) ^ ROTRIGHT(x, 18) ^ ((x) >> 3))

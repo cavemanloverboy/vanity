@@ -175,12 +175,12 @@ typedef struct {
 #define GRIND_THREADS 256
 #endif
 #ifndef GRIND_MIN_BLOCKS
-#define GRIND_MIN_BLOCKS 3
+#define GRIND_MIN_BLOCKS 2
 #endif
 
 template<bool MULTI, bool PREFIX_FAST>
 __global__ void __launch_bounds__(GRIND_THREADS, GRIND_MIN_BLOCKS)
-vanity_search(uint8_t *buffer, uint64_t stride, unsigned long long max_ns);
+vanity_search(uint8_t *buffer, uint32_t fma_one, unsigned long long max_ns);
 
 template <typename Kernel>
 static int grind_one_wave_blocks(Kernel kernel, int nthreads, int sms)
@@ -348,21 +348,21 @@ extern "C" void gpu_grind_launch(void *opaque, uint8_t *seed)
     cudaMemcpyToSymbol(done, &zero, sizeof(int));
     cudaMemcpyToSymbol(count, &zero_ull, sizeof(unsigned long long));
 
-    uint64_t stride = (uint64_t)ctx->num_blocks * ctx->num_threads;
+    uint32_t fma_one = 1U;
     if (ctx->multi) {
         if (ctx->prefix_fast)
             vanity_search<true, true><<<ctx->num_blocks, ctx->num_threads, 0, ctx->stream>>>(
-                ctx->d_buffer, stride, ctx->target_ns);
+                ctx->d_buffer, fma_one, ctx->target_ns);
         else
             vanity_search<true, false><<<ctx->num_blocks, ctx->num_threads, 0, ctx->stream>>>(
-                ctx->d_buffer, stride, ctx->target_ns);
+                ctx->d_buffer, fma_one, ctx->target_ns);
     } else {
         if (ctx->prefix_fast)
             vanity_search<false, true><<<ctx->num_blocks, ctx->num_threads, 0, ctx->stream>>>(
-                ctx->d_buffer, stride, ctx->target_ns);
+                ctx->d_buffer, fma_one, ctx->target_ns);
         else
             vanity_search<false, false><<<ctx->num_blocks, ctx->num_threads, 0, ctx->stream>>>(
-                ctx->d_buffer, stride, ctx->target_ns);
+                ctx->d_buffer, fma_one, ctx->target_ns);
     }
 
     cudaError_t launch_err = cudaGetLastError();
@@ -410,26 +410,61 @@ extern "C" void gpu_grind_destroy(void *opaque)
 #define SHA_R_ROLL(K, I) \
     do { WORD _wi = ROLL_W(I); VANITY_SHA_R((K), _wi); } while (0)
 
+#define ADD_FMA(A, B, ONE) vanity_add_fma((A), (B), (ONE))
+
+#define VANITY_SHA_R_WK_FMA(WK, ONE)                         \
+    do {                                                     \
+        WORD _t1 = ADD_FMA(h, (WK), (ONE));                  \
+        _t1 = ADD_FMA(_t1, CH(e, f, g), (ONE));              \
+        _t1 = ADD_FMA(_t1, EP1(e), (ONE));                   \
+        WORD _t2 = ADD_FMA(EP0(a), MAJ(a, b, c), (ONE));     \
+        h = g; g = f; f = e;                                 \
+        e = ADD_FMA(d, _t1, (ONE));                          \
+        d = c; c = b; b = a;                                 \
+        a = ADD_FMA(_t1, _t2, (ONE));                        \
+    } while (0)
+
+#define VANITY_SHA_R_FMA(K, M, ONE)                          \
+    do {                                                     \
+        WORD _t1 = ADD_FMA(h, (K), (ONE));                   \
+        _t1 = ADD_FMA(_t1, (M), (ONE));                      \
+        _t1 = ADD_FMA(_t1, CH(e, f, g), (ONE));              \
+        _t1 = ADD_FMA(_t1, EP1(e), (ONE));                   \
+        WORD _t2 = ADD_FMA(EP0(a), MAJ(a, b, c), (ONE));     \
+        h = g; g = f; f = e;                                 \
+        e = ADD_FMA(d, _t1, (ONE));                          \
+        d = c; c = b; b = a;                                 \
+        a = ADD_FMA(_t1, _t2, (ONE));                        \
+    } while (0)
+
+#define ROLL_W_FMA(I, ONE)                                                    \
+    (W[(I) & 15] = ADD_FMA(                                                   \
+        ADD_FMA(W[(I) & 15], SIG0(W[((I) - 15) & 15]), (ONE)),                \
+        ADD_FMA(W[((I) - 7) & 15], SIG1(W[((I) - 2) & 15]), (ONE)), (ONE)))
+
+#define SHA_R_ROLL_FMA(K, I, ONE) \
+    do { WORD _wi = ROLL_W_FMA((I), (ONE)); VANITY_SHA_R_FMA((K), _wi, (ONE)); } while (0)
+
 /* Block-uniform precomputed state after block-0 rounds 0..14 (plus hoisted
-   round-15 terms) and schedule constants for W[16..31]. Because only W[15]
-   varies across a block's 32-byte seeds, all 16 rounds 0..15 collapse to
-   3 adds and W[16,18,20] are 100% constant. */
+   round-15..18 terms) and schedule constants for W[16..35]. Because only W[15]
+   varies across a block's 32-byte seeds, rounds 0..15 collapse to 3 adds and
+   W[16,18,20] + SIG0(W[16,18,20]) are 100% constant. */
 struct GrindBlockPrecomp {
     WORD sw[7];       /* seed[0..27] = W[8..14] */
     WORD sr14[7];     /* a..g after round 14; h is folded into r15_t1_base */
     WORD r15_t1_base, r15_t2;
+    WORD r16_h_wk, r17_h_k, r18_h_wk;
     WORD w16, c17, w18, c19, w20, c21, c22, c23;
-    WORD c24, c25, c26, c27, c28, c29, c31;
-    WORD w16_k16, w18_k18, w20_k20;
-    int stop;
+    WORD c24, c25, c26, c27, c28, c29, c31, c33, c35;
+    WORD w20_k20;
 };
 
 template<bool MULTI, bool PREFIX_FAST>
 __global__ void __launch_bounds__(GRIND_THREADS, GRIND_MIN_BLOCKS)
-vanity_search(uint8_t *buffer, uint64_t stride, unsigned long long max_ns)
+vanity_search(uint8_t *buffer, uint32_t fma_one, unsigned long long max_ns)
 {
-    (void)stride;
     __shared__ GrindBlockPrecomp sh;
+    __shared__ int sh_stop;
     __shared__ uint8_t sh_rng[32];
 
     uint64_t pat_len;
@@ -452,7 +487,7 @@ vanity_search(uint8_t *buffer, uint64_t stride, unsigned long long max_ns)
 
     if (threadIdx.x == 0) {
         grind_sha256_40(buffer, (uint64_t)blockIdx.x, sh_rng);
-        sh.stop = 0;
+        sh_stop = 0;
     }
     __syncthreads();
 
@@ -461,6 +496,10 @@ vanity_search(uint8_t *buffer, uint64_t stride, unsigned long long max_ns)
        x 'A'..'Z' (676 hashes) per outer block re-seed. */
     const WORD my_hi = ((0x41U + ((threadIdx.x >> 4) & 15U)) << 24)
                      | ((0x41U + (threadIdx.x & 15U)) << 16);
+
+    /* Kernel parameter `fma_one == 1` is runtime-opaque to ptxas, forcing true
+       FMA-pipe IMAD (Rd = Ra * R_one + Rc) instead of ALU-pipe IADD3. */
+    const WORD one = fma_one;
 
     unsigned long long start_ns = grind_wall_ns();
     uint64_t iter = 0;
@@ -471,7 +510,7 @@ vanity_search(uint8_t *buffer, uint64_t stride, unsigned long long max_ns)
         __syncthreads();
         if (threadIdx.x == 0) {
             if (__ldcg(&done) != 0 || (grind_wall_ns() - start_ns >= max_ns)) {
-                sh.stop = 1;
+                sh_stop = 1;
             } else {
                 if (outer > 0) {
                     grind_sha256_40(sh_rng, (uint64_t)outer, sh_rng);
@@ -519,112 +558,170 @@ vanity_search(uint8_t *buffer, uint64_t stride, unsigned long long max_ns)
                 WORD c28 = SIG0(sw[5]) + sw[4];
                 WORD c29 = SIG0(sw[6]) + sw[5];
                 WORD c31 = SIG0(w16);
+                WORD c33 = SIG0(w18);
+                WORD c35 = SIG0(w20);
 
                 sh.w16 = w16; sh.c17 = c17; sh.w18 = w18; sh.c19 = c19;
                 sh.w20 = w20; sh.c21 = c21; sh.c22 = c22; sh.c23 = c23;
                 sh.c24 = c24; sh.c25 = c25; sh.c26 = c26; sh.c27 = c27;
-                sh.c28 = c28; sh.c29 = c29; sh.c31 = c31;
-                sh.w16_k16 = w16 + 0xE49B69C1U;
-                sh.w18_k18 = w18 + 0x0FC19DC6U;
-                sh.w20_k20 = w20 + 0x2DE92C6FU;
+                sh.c28 = c28; sh.c29 = c29; sh.c31 = c31; sh.c33 = c33; sh.c35 = c35;
+                sh.r16_h_wk = g + w16 + 0xE49B69C1U;
+                sh.r17_h_k  = f + 0xEFBE4786U;
+                sh.r18_h_wk = e + w18 + 0x0FC19DC6U;
+                sh.w20_k20  = w20 + 0x2DE92C6FU;
             }
         }
         __syncthreads();
-        if (sh.stop) {
+        if (sh_stop) {
             atomicAdd(&count, iter);
             return;
         }
         outer++;
 
+        /* Hoist all block-uniform precomputed constants out of the inner loops
+           so ptxas can place them in Uniform Registers (UR) instead of emitting
+           ~30 LDS per hash across the __noinline__ slow-verify call barrier. */
+        const WORD p_sr0 = sh.sr14[0], p_sr1 = sh.sr14[1], p_sr2 = sh.sr14[2];
+        const WORD p_sr3 = sh.sr14[3], p_sr4 = sh.sr14[4], p_sr5 = sh.sr14[5];
+        const WORD p_r15_t1 = sh.r15_t1_base, p_r15_t2 = sh.r15_t2;
+        const WORD p_r16_hwk = sh.r16_h_wk, p_r17_hk = sh.r17_h_k, p_r18_hwk = sh.r18_h_wk;
+        const WORD p_w16 = sh.w16, p_c17 = sh.c17, p_w18 = sh.w18, p_c19 = sh.c19;
+        const WORD p_w20 = sh.w20, p_c21 = sh.c21, p_c22 = sh.c22, p_c23 = sh.c23;
+        const WORD p_c24 = sh.c24, p_c25 = sh.c25, p_c26 = sh.c26, p_c27 = sh.c27;
+        const WORD p_c28 = sh.c28, p_c29 = sh.c29, p_c31 = sh.c31;
+        const WORD p_c33 = sh.c33, p_c35 = sh.c35, p_w20_k20 = sh.w20_k20;
+        const WORD p_sw6 = sh.sw[6];
+
         /* Sweep 26 x 26 = 676 hashes per thread in 'A'..'Z' x 'A'..'Z'. */
         for (uint32_t d1 = 0; d1 < 26; ++d1) {
             WORD base_w15 = my_hi | ((0x41U + d1) << 8) | 0x41U;
+            WORD w15_shr10 = base_w15 >> 10; /* low 8 bits shifted out: constant across d0! */
             for (uint32_t d0 = 0; d0 < 26; ++d0) {
                 WORD w15 = base_w15 + d0;
 
                 /* Rounds 0..15 completed in 3 adds! */
-                WORD t1_r15 = sh.r15_t1_base + w15;
-                WORD a = sh.r15_t2 + t1_r15;
-                WORD b = sh.sr14[0], c = sh.sr14[1], d = sh.sr14[2];
-                WORD e = sh.sr14[3] + t1_r15;
-                WORD f = sh.sr14[4], g = sh.sr14[5], h = sh.sr14[6];
+                WORD t1_r15 = ADD_FMA(p_r15_t1, w15, one);
+                WORD a = ADD_FMA(p_r15_t2, t1_r15, one);
+                WORD b = p_sr0, c = p_sr1, d = p_sr2;
+                WORD e = ADD_FMA(p_sr3, t1_r15, one);
+                WORD f = p_sr4, g = p_sr5, h;
 
-                /* Block-0 rounds 16..31 with just-in-time W[16..31] populating rolling W[0..15]. */
+                /* Block-0 rounds 16..35 with just-in-time W[16..35] & hoisted SIG0(w16,w18,w20). */
                 WORD W[16];
-                W[0] = sh.w16;
-                VANITY_SHA_R_WK(sh.w16_k16);                                            /* r16 */
+                W[0] = p_w16;
+                { /* r16: h + w16 + K[16] pre-added in p_r16_hwk */
+                    WORD _t1 = ADD_FMA(p_r16_hwk, CH(e, f, g), one);
+                    _t1 = ADD_FMA(_t1, EP1(e), one);
+                    WORD _t2 = ADD_FMA(EP0(a), MAJ(a, b, c), one);
+                    h = g; g = f; f = e;
+                    e = ADD_FMA(d, _t1, one);
+                    d = c; c = b; b = a;
+                    a = ADD_FMA(_t1, _t2, one);
+                }
 
-                WORD w17 = SIG1(w15) + sh.c17;               W[1] = w17;
-                VANITY_SHA_R(0xEFBE4786U, w17);                                         /* r17 */
+                WORD sig1_w15 = XOR3(ROTRIGHT(w15, 17), ROTRIGHT(w15, 19), w15_shr10);
+                WORD w17 = ADD_FMA(sig1_w15, p_c17, one);               W[1] = w17;
+                { /* r17: h + K[17] pre-added in p_r17_hk */
+                    WORD _t1 = ADD_FMA(p_r17_hk, w17, one);
+                    _t1 = ADD_FMA(_t1, CH(e, f, g), one);
+                    _t1 = ADD_FMA(_t1, EP1(e), one);
+                    WORD _t2 = ADD_FMA(EP0(a), MAJ(a, b, c), one);
+                    h = g; g = f; f = e;
+                    e = ADD_FMA(d, _t1, one);
+                    d = c; c = b; b = a;
+                    a = ADD_FMA(_t1, _t2, one);
+                }
 
-                W[2] = sh.w18;
-                VANITY_SHA_R_WK(sh.w18_k18);                                            /* r18 */
+                W[2] = p_w18;
+                { /* r18: h + w18 + K[18] pre-added in p_r18_hwk */
+                    WORD _t1 = ADD_FMA(p_r18_hwk, CH(e, f, g), one);
+                    _t1 = ADD_FMA(_t1, EP1(e), one);
+                    WORD _t2 = ADD_FMA(EP0(a), MAJ(a, b, c), one);
+                    h = g; g = f; f = e;
+                    e = ADD_FMA(d, _t1, one);
+                    d = c; c = b; b = a;
+                    a = ADD_FMA(_t1, _t2, one);
+                }
 
-                WORD w19 = SIG1(w17) + sh.c19;               W[3] = w19;
-                VANITY_SHA_R(0x240CA1CCU, w19);                                         /* r19 */
+                WORD w19 = ADD_FMA(SIG1(w17), p_c19, one);               W[3] = w19;
+                VANITY_SHA_R_FMA(0x240CA1CCU, w19, one);                                          /* r19 */
 
-                W[4] = sh.w20;
-                VANITY_SHA_R_WK(sh.w20_k20);                                            /* r20 */
+                W[4] = p_w20;
+                VANITY_SHA_R_WK_FMA(p_w20_k20, one);                                              /* r20 */
 
-                WORD w21 = SIG1(w19) + sh.c21;               W[5] = w21;
-                VANITY_SHA_R(0x4A7484AAU, w21);                                         /* r21 */
+                WORD w21 = ADD_FMA(SIG1(w19), p_c21, one);               W[5] = w21;
+                VANITY_SHA_R_FMA(0x4A7484AAU, w21, one);                                          /* r21 */
 
-                WORD w22 = w15 + sh.c22;                     W[6] = w22;
-                VANITY_SHA_R(0x5CB0A9DCU, w22);                                         /* r22 */
+                WORD w22 = ADD_FMA(w15, p_c22, one);                     W[6] = w22;
+                VANITY_SHA_R_FMA(0x5CB0A9DCU, w22, one);                                          /* r22 */
 
-                WORD w23 = SIG1(w21) + sh.c23;               W[7] = w23;
-                VANITY_SHA_R(0x76F988DAU, w23);                                         /* r23 */
+                WORD w23 = ADD_FMA(SIG1(w21), p_c23, one);               W[7] = w23;
+                VANITY_SHA_R_FMA(0x76F988DAU, w23, one);                                          /* r23 */
 
-                WORD w24 = SIG1(w22) + w17 + sh.c24;         W[8] = w24;
-                VANITY_SHA_R(0x983E5152U, w24);                                         /* r24 */
+                WORD w24 = ADD_FMA(ADD_FMA(SIG1(w22), w17, one), p_c24, one); W[8] = w24;
+                VANITY_SHA_R_FMA(0x983E5152U, w24, one);                                          /* r24 */
 
-                WORD w25 = SIG1(w23) + sh.c25;               W[9] = w25;
-                VANITY_SHA_R(0xA831C66DU, w25);                                         /* r25 */
+                WORD w25 = ADD_FMA(SIG1(w23), p_c25, one);               W[9] = w25;
+                VANITY_SHA_R_FMA(0xA831C66DU, w25, one);                                          /* r25 */
 
-                WORD w26 = SIG1(w24) + w19 + sh.c26;         W[10] = w26;
-                VANITY_SHA_R(0xB00327C8U, w26);                                         /* r26 */
+                WORD w26 = ADD_FMA(ADD_FMA(SIG1(w24), w19, one), p_c26, one); W[10] = w26;
+                VANITY_SHA_R_FMA(0xB00327C8U, w26, one);                                          /* r26 */
 
-                WORD w27 = SIG1(w25) + sh.c27;               W[11] = w27;
-                VANITY_SHA_R(0xBF597FC7U, w27);                                         /* r27 */
+                WORD w27 = ADD_FMA(SIG1(w25), p_c27, one);               W[11] = w27;
+                VANITY_SHA_R_FMA(0xBF597FC7U, w27, one);                                          /* r27 */
 
-                WORD w28 = SIG1(w26) + w21 + sh.c28;         W[12] = w28;
-                VANITY_SHA_R(0xC6E00BF3U, w28);                                         /* r28 */
+                WORD w28 = ADD_FMA(ADD_FMA(SIG1(w26), w21, one), p_c28, one); W[12] = w28;
+                VANITY_SHA_R_FMA(0xC6E00BF3U, w28, one);                                          /* r28 */
 
-                WORD w29 = SIG1(w27) + w22 + sh.c29;         W[13] = w29;
-                VANITY_SHA_R(0xD5A79147U, w29);                                         /* r29 */
+                WORD w29 = ADD_FMA(ADD_FMA(SIG1(w27), w22, one), p_c29, one); W[13] = w29;
+                VANITY_SHA_R_FMA(0xD5A79147U, w29, one);                                          /* r29 */
 
-                WORD w30 = SIG1(w28) + w23 + SIG0(w15) + sh.sw[6]; W[14] = w30;
-                VANITY_SHA_R(0x06CA6351U, w30);                                         /* r30 */
+                WORD w30 = ADD_FMA(ADD_FMA(SIG1(w28), w23, one), ADD_FMA(SIG0(w15), p_sw6, one), one);
+                W[14] = w30;
+                VANITY_SHA_R_FMA(0x06CA6351U, w30, one);                                          /* r30 */
 
-                WORD w31 = SIG1(w29) + w24 + w15 + sh.c31;   W[15] = w31;
-                VANITY_SHA_R(0x14292967U, w31);                                         /* r31 */
+                WORD w31 = ADD_FMA(ADD_FMA(SIG1(w29), w24, one), ADD_FMA(w15, p_c31, one), one);
+                W[15] = w31;
+                VANITY_SHA_R_FMA(0x14292967U, w31, one);                                          /* r31 */
 
-                /* Block-0 rounds 32..63 (only 32 full rolling schedule words!) */
-                SHA_R_ROLL(0x27B70A85U, 32); SHA_R_ROLL(0x2E1B2138U, 33);
-                SHA_R_ROLL(0x4D2C6DFCU, 34); SHA_R_ROLL(0x53380D13U, 35);
-                SHA_R_ROLL(0x650A7354U, 36); SHA_R_ROLL(0x766A0ABBU, 37);
-                SHA_R_ROLL(0x81C2C92EU, 38); SHA_R_ROLL(0x92722C85U, 39);
-                SHA_R_ROLL(0xA2BFE8A1U, 40); SHA_R_ROLL(0xA81A664BU, 41);
-                SHA_R_ROLL(0xC24B8B70U, 42); SHA_R_ROLL(0xC76C51A3U, 43);
-                SHA_R_ROLL(0xD192E819U, 44); SHA_R_ROLL(0xD6990624U, 45);
-                SHA_R_ROLL(0xF40E3585U, 46); SHA_R_ROLL(0x106AA070U, 47);
-                SHA_R_ROLL(0x19A4C116U, 48); SHA_R_ROLL(0x1E376C08U, 49);
-                SHA_R_ROLL(0x2748774CU, 50); SHA_R_ROLL(0x34B0BCB5U, 51);
-                SHA_R_ROLL(0x391C0CB3U, 52); SHA_R_ROLL(0x4ED8AA4AU, 53);
-                SHA_R_ROLL(0x5B9CCA4FU, 54); SHA_R_ROLL(0x682E6FF3U, 55);
-                SHA_R_ROLL(0x748F82EEU, 56); SHA_R_ROLL(0x78A5636FU, 57);
-                SHA_R_ROLL(0x84C87814U, 58); SHA_R_ROLL(0x8CC70208U, 59);
-                SHA_R_ROLL(0x90BEFFFAU, 60); SHA_R_ROLL(0xA4506CEBU, 61);
-                SHA_R_ROLL(0xBEF9A3F7U, 62); SHA_R_ROLL(0xC67178F2U, 63);
+                /* r32..r35: SIG0(w18)=p_c33 and SIG0(w20)=p_c35 are hoisted! */
+                SHA_R_ROLL_FMA(0x27B70A85U, 32, one);
+                { /* r33: W[1] += SIG1(W[15]) + W[10] + SIG0(W[2]=w18) */
+                    WORD _w33 = ADD_FMA(ADD_FMA(W[1], p_c33, one), ADD_FMA(W[10], SIG1(W[15]), one), one);
+                    W[1] = _w33;
+                    VANITY_SHA_R_FMA(0x2E1B2138U, _w33, one);
+                }
+                SHA_R_ROLL_FMA(0x4D2C6DFCU, 34, one);
+                { /* r35: W[3] += SIG1(W[1]) + W[12] + SIG0(W[4]=w20) */
+                    WORD _w35 = ADD_FMA(ADD_FMA(W[3], p_c35, one), ADD_FMA(W[12], SIG1(W[1]), one), one);
+                    W[3] = _w35;
+                    VANITY_SHA_R_FMA(0x53380D13U, _w35, one);
+                }
 
-                WORD s0 = 0x6a09e667U + a;
-                WORD s1 = 0xbb67ae85U + b;
-                WORD s2 = 0x3c6ef372U + c;
-                WORD s3 = 0xa54ff53aU + d;
-                WORD s4 = 0x510e527fU + e;
-                WORD s5 = 0x9b05688cU + f;
-                WORD s6 = 0x1f83d9abU + g;
-                WORD s7 = 0x5be0cd19U + h;
+                /* Block-0 rounds 36..63 (only 28 full rolling schedule words!) */
+                SHA_R_ROLL_FMA(0x650A7354U, 36, one); SHA_R_ROLL_FMA(0x766A0ABBU, 37, one);
+                SHA_R_ROLL_FMA(0x81C2C92EU, 38, one); SHA_R_ROLL_FMA(0x92722C85U, 39, one);
+                SHA_R_ROLL_FMA(0xA2BFE8A1U, 40, one); SHA_R_ROLL_FMA(0xA81A664BU, 41, one);
+                SHA_R_ROLL_FMA(0xC24B8B70U, 42, one); SHA_R_ROLL_FMA(0xC76C51A3U, 43, one);
+                SHA_R_ROLL_FMA(0xD192E819U, 44, one); SHA_R_ROLL_FMA(0xD6990624U, 45, one);
+                SHA_R_ROLL_FMA(0xF40E3585U, 46, one); SHA_R_ROLL_FMA(0x106AA070U, 47, one);
+                SHA_R_ROLL_FMA(0x19A4C116U, 48, one); SHA_R_ROLL_FMA(0x1E376C08U, 49, one);
+                SHA_R_ROLL_FMA(0x2748774CU, 50, one); SHA_R_ROLL_FMA(0x34B0BCB5U, 51, one);
+                SHA_R_ROLL_FMA(0x391C0CB3U, 52, one); SHA_R_ROLL_FMA(0x4ED8AA4AU, 53, one);
+                SHA_R_ROLL_FMA(0x5B9CCA4FU, 54, one); SHA_R_ROLL_FMA(0x682E6FF3U, 55, one);
+                SHA_R_ROLL_FMA(0x748F82EEU, 56, one); SHA_R_ROLL_FMA(0x78A5636FU, 57, one);
+                SHA_R_ROLL_FMA(0x84C87814U, 58, one); SHA_R_ROLL_FMA(0x8CC70208U, 59, one);
+                SHA_R_ROLL_FMA(0x90BEFFFAU, 60, one); SHA_R_ROLL_FMA(0xA4506CEBU, 61, one);
+                SHA_R_ROLL_FMA(0xBEF9A3F7U, 62, one); SHA_R_ROLL_FMA(0xC67178F2U, 63, one);
+
+                WORD s0 = ADD_FMA(a, 0x6a09e667U, one);
+                WORD s1 = ADD_FMA(b, 0xbb67ae85U, one);
+                WORD s2 = ADD_FMA(c, 0x3c6ef372U, one);
+                WORD s3 = ADD_FMA(d, 0xa54ff53aU, one);
+                WORD s4 = ADD_FMA(e, 0x510e527fU, one);
+                WORD s5 = ADD_FMA(f, 0x9b05688cU, one);
+                WORD s6 = ADD_FMA(g, 0x1f83d9abU, one);
+                WORD s7 = ADD_FMA(h, 0x5be0cd19U, one);
 
                 /* ── Block 1: pre-added W1+K from __constant__ memory ── */
                 a = s0; b = s1; c = s2; d = s3;
@@ -632,20 +729,22 @@ vanity_search(uint8_t *buffer, uint64_t stride, unsigned long long max_ns)
 
 #pragma unroll
                 for (int r = 0; r < 63; ++r) {
-                    VANITY_SHA_R_WK(d_sha_W1_K[r]);
+                    VANITY_SHA_R_WK_FMA(d_sha_W1_K[r], one);
                 }
 
                 bool maybe;
                 if (PREFIX_FAST) {
-                    WORD t1 = h + EP1(e) + CH(e, f, g) + d_sha_W1_K[63];
-                    WORD t2 = EP0(a) + MAJ(a, b, c);
-                    WORD o0 = s0 + (t1 + t2);
+                    WORD t1 = ADD_FMA(h, d_sha_W1_K[63], one);
+                    t1 = ADD_FMA(t1, CH(e, f, g), one);
+                    t1 = ADD_FMA(t1, EP1(e), one);
+                    WORD t2 = ADD_FMA(EP0(a), MAJ(a, b, c), one);
+                    WORD o0 = ADD_FMA(s0, ADD_FMA(t1, t2, one), one);
                     maybe = vanity_ff_check_prefix32(o0);
                 } else {
-                    VANITY_SHA_R_WK(d_sha_W1_K[63]);
+                    VANITY_SHA_R_WK_FMA(d_sha_W1_K[63], one);
                     uint dig[8] = {
-                        s0 + a, s1 + b, s2 + c, s3 + d,
-                        s4 + e, s5 + f, s6 + g, s7 + h
+                        ADD_FMA(s0, a, one), ADD_FMA(s1, b, one), ADD_FMA(s2, c, one), ADD_FMA(s3, d, one),
+                        ADD_FMA(s4, e, one), ADD_FMA(s5, f, one), ADD_FMA(s6, g, one), ADD_FMA(s7, h, one)
                     };
                     maybe = vanity_ff_maybe_match(dig);
                 }
@@ -672,11 +771,11 @@ vanity_search(uint8_t *buffer, uint64_t stride, unsigned long long max_ns)
                             out[30] = (uint8_t)(w15 >>  8);
                             out[31] = (uint8_t)(w15      );
                         }
-                        sh.stop = 1;
+                        sh_stop = 1;
                     }
                 }
-                iter++;
             }
         }
+        iter += 676ULL;
     }
 }

@@ -11,10 +11,10 @@ __device__ static int kp_done = 0;
 __device__ static unsigned long long kp_count = 0;
 
 #ifndef KP_MAX_THREADS
-#define KP_MAX_THREADS 128
+#define KP_MAX_THREADS 256
 #endif
 #ifndef KP_MIN_BLOCKS
-#define KP_MIN_BLOCKS 4
+#define KP_MIN_BLOCKS 2
 #endif
 #ifndef KP_BATCH
 #define KP_BATCH 96

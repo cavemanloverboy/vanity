@@ -28,7 +28,7 @@ VANITY_CUDA_ARCH=86 cargo install vanity --features=gpu
 
 If a launch prints `no kernel image is available for execution on the device`, the binary was built without your GPU's architecture — rebuild with the right `VANITY_CUDA_ARCH`.
 
-Keypair CUDA builds use a width-16 affine comb table by default (~45 MB, fits in an RTX 4090's 72 MB L2 cache, ~760M keys/s on a 4090). Wider tables do fewer additions per scalar; `VANITY_COMB_WIDTH` accepts 5 through 16.
+Keypair CUDA builds use a width-16 affine comb table by default (~45 MB, fits in an RTX 4090's 72 MB L2 cache, ~865M keys/s on a 4090). Wider tables do fewer additions per scalar; `VANITY_COMB_WIDTH` accepts 5 through 16.
 
 On Apple Silicon, build the native Metal backend:
 
@@ -220,7 +220,7 @@ Approximate single-device throughput:
 | Backend | Device | seeds/s | keypairs/s |
 | --- | --- | --- | --- |
 | CPU    | AMD EPYC 9275F (48 threads, AVX-512 IFMA) | ~201 M | ~33 M |
-| CUDA   | RTX 4090   | ~8.6B B | ~240 M |
+| CUDA   | RTX 4090   | ~13.4 B | ~865 M |
 | OpenCL | Apple Silicon | ~315 M  | ~15 M  |
 | Metal  | Apple M5 Pro (20 GPU cores) | unmeasured | ~36 M |
 

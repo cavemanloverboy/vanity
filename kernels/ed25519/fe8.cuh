@@ -142,25 +142,50 @@ static __device__ __forceinline__ void fe8_neg_canon(fe8 h, const fe8 a)
 }
 
 /* Unified single-block 8x32-bit modular multiplication mod (2^255 - 19).
-   Zero MOV overhead and 100% output/input register-alias safe. */
-#define FE8_PTX_ROW(ai, p0,p1,p2,p3,p4,p5,p6,p7,p8)                     \
-    "mad.lo.cc.u32  " #p0 ", " ai ", %16, " #p0 ";\n\t"                 \
-    "madc.hi.cc.u32 " #p1 ", " ai ", %16, " #p1 ";\n\t"                 \
-    "madc.lo.cc.u32 " #p2 ", " ai ", %18, " #p2 ";\n\t"                 \
-    "madc.hi.cc.u32 " #p3 ", " ai ", %18, " #p3 ";\n\t"                 \
-    "madc.lo.cc.u32 " #p4 ", " ai ", %20, " #p4 ";\n\t"                 \
-    "madc.hi.cc.u32 " #p5 ", " ai ", %20, " #p5 ";\n\t"                 \
-    "madc.lo.cc.u32 " #p6 ", " ai ", %22, " #p6 ";\n\t"                 \
-    "madc.hi.cc.u32 " #p7 ", " ai ", %22, " #p7 ";\n\t"                 \
-    "addc.u32       " #p8 ", 0, 0;\n\t"                                 \
-    "mad.lo.cc.u32  " #p1 ", " ai ", %17, " #p1 ";\n\t"                 \
-    "madc.hi.cc.u32 " #p2 ", " ai ", %17, " #p2 ";\n\t"                 \
-    "madc.lo.cc.u32 " #p3 ", " ai ", %19, " #p3 ";\n\t"                 \
-    "madc.hi.cc.u32 " #p4 ", " ai ", %19, " #p4 ";\n\t"                 \
-    "madc.lo.cc.u32 " #p5 ", " ai ", %21, " #p5 ";\n\t"                 \
-    "madc.hi.cc.u32 " #p6 ", " ai ", %21, " #p6 ";\n\t"                 \
-    "madc.lo.cc.u32 " #p7 ", " ai ", %23, " #p7 ";\n\t"                 \
-    "madc.hi.u32    " #p8 ", " ai ", %23, " #p8 ";\n\t"
+   Separates even (i+j even) and odd (i+j odd) products into fixed 64-bit
+   register pairs (e0..e7, o0..o6) so ptxas emits native IMAD.WIDE.U32.X
+   with ZERO odd-pair register-alignment MOVs! */
+#define FE8_EO_FIRST(ai, b0, b1, b2, b3, p0l,p0h, p1l,p1h, p2l,p2h, p3l,p3h) \
+    "mul.lo.u32     " #p0l ", " ai ", " b0 ";\n\t" \
+    "mul.hi.u32     " #p0h ", " ai ", " b0 ";\n\t" \
+    "mul.lo.u32     " #p1l ", " ai ", " b1 ";\n\t" \
+    "mul.hi.u32     " #p1h ", " ai ", " b1 ";\n\t" \
+    "mul.lo.u32     " #p2l ", " ai ", " b2 ";\n\t" \
+    "mul.hi.u32     " #p2h ", " ai ", " b2 ";\n\t" \
+    "mul.lo.u32     " #p3l ", " ai ", " b3 ";\n\t" \
+    "mul.hi.u32     " #p3h ", " ai ", " b3 ";\n\t"
+
+#define FE8_EO_NEW(ai, b0, b1, b2, b3, p0l,p0h, p1l,p1h, p2l,p2h, p3l,p3h) \
+    "mad.lo.cc.u32  " #p0l ", " ai ", " b0 ", " #p0l ";\n\t" \
+    "madc.hi.cc.u32 " #p0h ", " ai ", " b0 ", " #p0h ";\n\t" \
+    "madc.lo.cc.u32 " #p1l ", " ai ", " b1 ", " #p1l ";\n\t" \
+    "madc.hi.cc.u32 " #p1h ", " ai ", " b1 ", " #p1h ";\n\t" \
+    "madc.lo.cc.u32 " #p2l ", " ai ", " b2 ", " #p2l ";\n\t" \
+    "madc.hi.cc.u32 " #p2h ", " ai ", " b2 ", " #p2h ";\n\t" \
+    "madc.lo.cc.u32 " #p3l ", " ai ", " b3 ", 0;\n\t" \
+    "madc.hi.u32    " #p3h ", " ai ", " b3 ", 0;\n\t"
+
+#define FE8_EO_CARRY(ai, b0, b1, b2, b3, p0l,p0h, p1l,p1h, p2l,p2h, p3l,p3h, cl,ch) \
+    "mad.lo.cc.u32  " #p0l ", " ai ", " b0 ", " #p0l ";\n\t" \
+    "madc.hi.cc.u32 " #p0h ", " ai ", " b0 ", " #p0h ";\n\t" \
+    "madc.lo.cc.u32 " #p1l ", " ai ", " b1 ", " #p1l ";\n\t" \
+    "madc.hi.cc.u32 " #p1h ", " ai ", " b1 ", " #p1h ";\n\t" \
+    "madc.lo.cc.u32 " #p2l ", " ai ", " b2 ", " #p2l ";\n\t" \
+    "madc.hi.cc.u32 " #p2h ", " ai ", " b2 ", " #p2h ";\n\t" \
+    "madc.lo.cc.u32 " #p3l ", " ai ", " b3 ", " #p3l ";\n\t" \
+    "madc.hi.cc.u32 " #p3h ", " ai ", " b3 ", " #p3h ";\n\t" \
+    "addc.u32       " #cl  ", 0, 0;\n\t" \
+    "mov.u32        " #ch  ", 0;\n\t"
+
+#define FE8_EO_LAST(ai, b0, b1, b2, b3, p0l,p0h, p1l,p1h, p2l,p2h, p3l,p3h) \
+    "mad.lo.cc.u32  " #p0l ", " ai ", " b0 ", " #p0l ";\n\t" \
+    "madc.hi.cc.u32 " #p0h ", " ai ", " b0 ", " #p0h ";\n\t" \
+    "madc.lo.cc.u32 " #p1l ", " ai ", " b1 ", " #p1l ";\n\t" \
+    "madc.hi.cc.u32 " #p1h ", " ai ", " b1 ", " #p1h ";\n\t" \
+    "madc.lo.cc.u32 " #p2l ", " ai ", " b2 ", " #p2l ";\n\t" \
+    "madc.hi.cc.u32 " #p2h ", " ai ", " b2 ", " #p2h ";\n\t" \
+    "madc.lo.cc.u32 " #p3l ", " ai ", " b3 ", " #p3l ";\n\t" \
+    "madc.hi.u32    " #p3h ", " ai ", " b3 ", " #p3h ";\n\t"
 
 #define FE8_PTX_REDUCE_OUT                                              \
     "mad.lo.cc.u32  _t0, _t8,  38, _t0;\n\t"                            \
@@ -200,31 +225,86 @@ static __device__ FE8_MUL_ATTR void fe8_mul(fe8 h, const fe8 a, const fe8 b)
     uint32_t r0, r1, r2, r3, r4, r5, r6, r7;
     asm(
         "{\n\t"
-        ".reg .u32 _t0,_t1,_t2,_t3,_t4,_t5,_t6,_t7,_t8,_t9,_t10,_t11,_t12,_t13,_t14,_t15,_c;\n\t"
-        "mul.lo.u32     _t0, %8, %16;\n\t"
-        "mul.hi.u32     _t1, %8, %16;\n\t"
-        "mul.lo.u32     _t2, %8, %18;\n\t"
-        "mul.hi.u32     _t3, %8, %18;\n\t"
-        "mul.lo.u32     _t4, %8, %20;\n\t"
-        "mul.hi.u32     _t5, %8, %20;\n\t"
-        "mul.lo.u32     _t6, %8, %22;\n\t"
-        "mul.hi.u32     _t7, %8, %22;\n\t"
-        "mad.lo.cc.u32  _t1, %8, %17, _t1;\n\t"
-        "madc.hi.cc.u32 _t2, %8, %17, _t2;\n\t"
-        "madc.lo.cc.u32 _t3, %8, %19, _t3;\n\t"
-        "madc.hi.cc.u32 _t4, %8, %19, _t4;\n\t"
-        "madc.lo.cc.u32 _t5, %8, %21, _t5;\n\t"
-        "madc.hi.cc.u32 _t6, %8, %21, _t6;\n\t"
-        "madc.lo.cc.u32 _t7, %8, %23, _t7;\n\t"
-        "madc.hi.u32    _t8, %8, %23, 0;\n\t"
-        FE8_PTX_ROW("%9",  _t1,_t2,_t3,_t4,_t5,_t6,_t7,_t8,_t9)
-        FE8_PTX_ROW("%10", _t2,_t3,_t4,_t5,_t6,_t7,_t8,_t9,_t10)
-        FE8_PTX_ROW("%11", _t3,_t4,_t5,_t6,_t7,_t8,_t9,_t10,_t11)
-        FE8_PTX_ROW("%12", _t4,_t5,_t6,_t7,_t8,_t9,_t10,_t11,_t12)
-        FE8_PTX_ROW("%13", _t5,_t6,_t7,_t8,_t9,_t10,_t11,_t12,_t13)
-        FE8_PTX_ROW("%14", _t6,_t7,_t8,_t9,_t10,_t11,_t12,_t13,_t14)
-        FE8_PTX_ROW("%15", _t7,_t8,_t9,_t10,_t11,_t12,_t13,_t14,_t15)
-        FE8_PTX_REDUCE_OUT
+        ".reg .u32 e0l,e0h,e1l,e1h,e2l,e2h,e3l,e3h,e4l,e4h,e5l,e5h,e6l,e6h,e7l,e7h;\n\t"
+        ".reg .u32 o0l,o0h,o1l,o1h,o2l,o2h,o3l,o3h,o4l,o4h,o5l,o5h,o6l,o6h,o7l,ce;\n\t"
+        /* Even-sum products (i+j even) into e0..e7 */
+        FE8_EO_FIRST("%8",  "%16","%18","%20","%22", e0l,e0h, e1l,e1h, e2l,e2h, e3l,e3h)
+        FE8_EO_NEW  ("%9",  "%17","%19","%21","%23", e1l,e1h, e2l,e2h, e3l,e3h, e4l,e4h)
+        FE8_EO_CARRY("%10", "%16","%18","%20","%22", e1l,e1h, e2l,e2h, e3l,e3h, e4l,e4h, e5l,e5h)
+        FE8_EO_LAST ("%11", "%17","%19","%21","%23", e2l,e2h, e3l,e3h, e4l,e4h, e5l,e5h)
+        FE8_EO_CARRY("%12", "%16","%18","%20","%22", e2l,e2h, e3l,e3h, e4l,e4h, e5l,e5h, e6l,e6h)
+        FE8_EO_LAST ("%13", "%17","%19","%21","%23", e3l,e3h, e4l,e4h, e5l,e5h, e6l,e6h)
+        FE8_EO_CARRY("%14", "%16","%18","%20","%22", e3l,e3h, e4l,e4h, e5l,e5h, e6l,e6h, e7l,e7h)
+        FE8_EO_LAST ("%15", "%17","%19","%21","%23", e4l,e4h, e5l,e5h, e6l,e6h, e7l,e7h)
+
+        /* Odd-sum products (i+j odd) into o0..o6 + o7l */
+        FE8_EO_FIRST("%8",  "%17","%19","%21","%23", o0l,o0h, o1l,o1h, o2l,o2h, o3l,o3h)
+        FE8_EO_CARRY("%9",  "%16","%18","%20","%22", o0l,o0h, o1l,o1h, o2l,o2h, o3l,o3h, o4l,o4h)
+        FE8_EO_LAST ("%10", "%17","%19","%21","%23", o1l,o1h, o2l,o2h, o3l,o3h, o4l,o4h)
+        FE8_EO_CARRY("%11", "%16","%18","%20","%22", o1l,o1h, o2l,o2h, o3l,o3h, o4l,o4h, o5l,o5h)
+        FE8_EO_LAST ("%12", "%17","%19","%21","%23", o2l,o2h, o3l,o3h, o4l,o4h, o5l,o5h)
+        FE8_EO_CARRY("%13", "%16","%18","%20","%22", o2l,o2h, o3l,o3h, o4l,o4h, o5l,o5h, o6l,o6h)
+        FE8_EO_LAST ("%14", "%17","%19","%21","%23", o3l,o3h, o4l,o4h, o5l,o5h, o6l,o6h)
+        "mad.lo.cc.u32  o3l, %15, %16, o3l;\n\t"
+        "madc.hi.cc.u32 o3h, %15, %16, o3h;\n\t"
+        "madc.lo.cc.u32 o4l, %15, %18, o4l;\n\t"
+        "madc.hi.cc.u32 o4h, %15, %18, o4h;\n\t"
+        "madc.lo.cc.u32 o5l, %15, %20, o5l;\n\t"
+        "madc.hi.cc.u32 o5h, %15, %20, o5h;\n\t"
+        "madc.lo.cc.u32 o6l, %15, %22, o6l;\n\t"
+        "madc.hi.cc.u32 o6h, %15, %22, o6h;\n\t"
+        "addc.u32       o7l, 0,   0;\n\t"
+
+        /* Combine E_hi + O_hi first (carry out of limb 15 is 0 since a*b < 2^512),
+           then reduce once with only 8 IMAD.WIDE instead of 16! */
+        "add.cc.u32     e4l, e4l, o3h;\n\t"
+        "addc.cc.u32    e4h, e4h, o4l;\n\t"
+        "addc.cc.u32    e5l, e5l, o4h;\n\t"
+        "addc.cc.u32    e5h, e5h, o5l;\n\t"
+        "addc.cc.u32    e6l, e6l, o5h;\n\t"
+        "addc.cc.u32    e6h, e6h, o6l;\n\t"
+        "addc.cc.u32    e7l, e7l, o6h;\n\t"
+        "addc.u32       e7h, e7h, o7l;\n\t"
+
+        "mad.lo.cc.u32  e0l, e4l, 38, e0l;\n\t"
+        "madc.hi.cc.u32 e0h, e4l, 38, e0h;\n\t"
+        "madc.lo.cc.u32 e1l, e5l, 38, e1l;\n\t"
+        "madc.hi.cc.u32 e1h, e5l, 38, e1h;\n\t"
+        "madc.lo.cc.u32 e2l, e6l, 38, e2l;\n\t"
+        "madc.hi.cc.u32 e2h, e6l, 38, e2h;\n\t"
+        "madc.lo.cc.u32 e3l, e7l, 38, e3l;\n\t"
+        "madc.hi.cc.u32 e3h, e7l, 38, e3h;\n\t"
+        "addc.u32       ce,  0,   0;\n\t"
+
+        "mad.lo.cc.u32  o0l, e4h, 38, o0l;\n\t"
+        "madc.hi.cc.u32 o0h, e4h, 38, o0h;\n\t"
+        "madc.lo.cc.u32 o1l, e5h, 38, o1l;\n\t"
+        "madc.hi.cc.u32 o1h, e5h, 38, o1h;\n\t"
+        "madc.lo.cc.u32 o2l, e6h, 38, o2l;\n\t"
+        "madc.hi.cc.u32 o2h, e6h, 38, o2h;\n\t"
+        "madc.lo.cc.u32 o3l, e7h, 38, o3l;\n\t"
+        "madc.hi.u32    o3h, e7h, 38, 0;\n\t"
+
+        /* Combine e0..e3 + (o0..o3l << 32) and fold total carry into %0..%7 */
+        "add.cc.u32     e0h, e0h, o0l;\n\t"
+        "addc.cc.u32    e1l, e1l, o0h;\n\t"
+        "addc.cc.u32    e1h, e1h, o1l;\n\t"
+        "addc.cc.u32    e2l, e2l, o1h;\n\t"
+        "addc.cc.u32    e2h, e2h, o2l;\n\t"
+        "addc.cc.u32    e3l, e3l, o2h;\n\t"
+        "addc.cc.u32    e3h, e3h, o3l;\n\t"
+        "addc.u32       ce,  ce,  o3h;\n\t"
+
+        "mad.lo.cc.u32  e0l, ce,  38, e0l;\n\t"
+        "addc.cc.u32    %1,  e0h, 0;\n\t"
+        "addc.cc.u32    %2,  e1l, 0;\n\t"
+        "addc.cc.u32    %3,  e1h, 0;\n\t"
+        "addc.cc.u32    %4,  e2l, 0;\n\t"
+        "addc.cc.u32    %5,  e2h, 0;\n\t"
+        "addc.cc.u32    %6,  e3l, 0;\n\t"
+        "addc.cc.u32    %7,  e3h, 0;\n\t"
+        "addc.u32       ce,  0,   0;\n\t"
+        "mad.lo.u32     %0,  ce,  38, e0l;\n\t"
         "}"
         : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3),
           "=r"(r4), "=r"(r5), "=r"(r6), "=r"(r7)
@@ -888,6 +968,11 @@ static __device__ __forceinline__ uint64_t lop3_u64(uint64_t a, uint64_t b, uint
     return ((uint64_t)rh << 32) | (uint64_t)rl;
 }
 
+static __device__ __forceinline__ uint64_t ror64_const(uint64_t x, unsigned int n)
+{
+    return (x >> n) | (x << (64U - n));
+}
+
 /* Takes 32-byte seed as 4 big-endian uint64_t words `seed_be[4]`.
    Zero-spill register-resident 16-word rolling SHA-512 with LOP3.B32.
    Outputs:
@@ -930,12 +1015,23 @@ static __device__ __forceinline__ void sha512_32_fast(
         (H) = _t1 + _t2; \
     } while (0)
 
-    /* Rounds 0..15 (w5..w14 are compile-time zero!) */
-    S512_STEP (a,b,c,d,e,f,g,h, K512_FAST[0],  w0);
+    /* Round 0: all IV inputs are compile-time constants! */
+    {
+        const uint64_t r0_t1_base = 0x5be0cd19137e2179ULL
+            + (ror64_const(0x510e527fade682d1ULL, 14) ^ ror64_const(0x510e527fade682d1ULL, 18) ^ ror64_const(0x510e527fade682d1ULL, 41))
+            + ((0x510e527fade682d1ULL & 0x9b05688c2b3e6c1fULL) ^ (~0x510e527fade682d1ULL & 0x1f83d9abfb41bd6bULL))
+            + 0x428a2f98d728ae22ULL;
+        const uint64_t r0_t2 =
+            (ror64_const(0x6a09e667f3bcc908ULL, 28) ^ ror64_const(0x6a09e667f3bcc908ULL, 34) ^ ror64_const(0x6a09e667f3bcc908ULL, 39))
+            + ((0x6a09e667f3bcc908ULL & 0xbb67ae8584caa73bULL) ^ (0x6a09e667f3bcc908ULL & 0x3c6ef372fe94f82bULL) ^ (0xbb67ae8584caa73bULL & 0x3c6ef372fe94f82bULL));
+        uint64_t _t1 = r0_t1_base + w0;
+        d += _t1;
+        h = _t1 + r0_t2;
+    }
     S512_STEP (h,a,b,c,d,e,f,g, K512_FAST[1],  w1);
     S512_STEP (g,h,a,b,c,d,e,f, K512_FAST[2],  w2);
     S512_STEP (f,g,h,a,b,c,d,e, K512_FAST[3],  w3);
-    S512_STEP (e,f,g,h,a,b,c,d, K512_FAST[4],  w4);
+    S512_STEP0(e,f,g,h,a,b,c,d, K512_FAST[4] + 0x8000000000000000ULL);
     S512_STEP0(d,e,f,g,h,a,b,c, K512_FAST[5]);
     S512_STEP0(c,d,e,f,g,h,a,b, K512_FAST[6]);
     S512_STEP0(b,c,d,e,f,g,h,a, K512_FAST[7]);
@@ -946,7 +1042,7 @@ static __device__ __forceinline__ void sha512_32_fast(
     S512_STEP0(e,f,g,h,a,b,c,d, K512_FAST[12]);
     S512_STEP0(d,e,f,g,h,a,b,c, K512_FAST[13]);
     S512_STEP0(c,d,e,f,g,h,a,b, K512_FAST[14]);
-    S512_STEP (b,c,d,e,f,g,h,a, K512_FAST[15], w15);
+    S512_STEP0(b,c,d,e,f,g,h,a, K512_FAST[15] + 256ULL);
 
     /* Rounds 16..79 in 4 register-resident 16-round chunks (ZERO local memory spills!) */
     #pragma unroll 1

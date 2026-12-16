@@ -914,7 +914,7 @@ fn run_gpu_workers<const OUT: usize>(
             }
         }
         if !any_ready {
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -923,7 +923,7 @@ fn run_gpu_workers<const OUT: usize>(
             continue;
         }
         while unsafe { (ops.query)(ctx.0) } == 0 {
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(1));
         }
         TOTAL_ATTEMPTS.fetch_add(read(ctx).1, Ordering::Relaxed);
     }
@@ -1476,7 +1476,7 @@ fn grind_doppler(mut args: DopplerArgs) {
                                     i, pubkey_str, time_sec
                                 );
                                 print_doppler_result(
-                                    &found_seed,
+                                    &pubkey_bytes,
                                     &pubkey_str,
                                 );
                                 save_keypair(
@@ -1542,7 +1542,7 @@ fn grind_doppler(mut args: DopplerArgs) {
                     time_secs,
                     (global_rate as u64).to_formatted_string(&Locale::en)
                 );
-                print_doppler_result(&seed, &pubkey_str);
+                print_doppler_result(&pubkey_bytes, &pubkey_str);
                 save_keypair(&seed, &pubkey_bytes, &pubkey_str);
                 if done(target_count) {
                     break;
