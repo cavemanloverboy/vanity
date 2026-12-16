@@ -707,7 +707,7 @@ static __device__ __forceinline__ void ge8_scalarmult_base_comb(
     uint32_t s7 = top_w >> 3;
     const uint32_t mask = (1U << COMB_W) - 1U;
 
-    /* Window 0: initialize directly from affine Niels in 1 mul instead of 7. */
+    /* Window 0: initialize directly from affine (x, y, x*y) with ZERO fe8_mul! */
     int digit0 = (int)(s0 & mask);
     int carry = (digit0 + COMB_POS) >> COMB_W;
     int d0 = digit0 - (carry << COMB_W);
@@ -716,19 +716,27 @@ static __device__ __forceinline__ void ge8_scalarmult_base_comb(
         bool neg = d0 < 0;
         int idx = (neg ? -d0 : d0) - 1;
         const ge8_affine_entry *ent = &table->entries[idx];
-        fe8 ypx, ymx;
-        if (!neg) {
-            fe8_ldg(ypx, &ent->ypx0, &ent->ypx1);
-            fe8_ldg(ymx, &ent->ymx0, &ent->ymx1);
-        } else {
-            fe8_ldg(ypx, &ent->ymx0, &ent->ymx1);
-            fe8_ldg(ymx, &ent->ypx0, &ent->ypx1);
+        uint4 v0 = __ldg(&ent->ypx0);
+        uint4 v1 = __ldg(&ent->ypx1);
+        uint4 v2 = __ldg(&ent->ymx0);
+        uint4 v3 = __ldg(&ent->ymx1);
+        uint4 v4 = __ldg(&ent->t2d0);
+        uint4 v5 = __ldg(&ent->t2d1);
+        fe8 x, xy, nx, nxy;
+        x[0]    = v0.x; x[1]    = v0.y; x[2]    = v0.z; x[3]    = v0.w;
+        x[4]    = v1.x; x[5]    = v1.y; x[6]    = v1.z; x[7]    = v1.w;
+        h->Y[0] = v2.x; h->Y[1] = v2.y; h->Y[2] = v2.z; h->Y[3] = v2.w;
+        h->Y[4] = v3.x; h->Y[5] = v3.y; h->Y[6] = v3.z; h->Y[7] = v3.w;
+        xy[0]   = v4.x; xy[1]   = v4.y; xy[2]   = v4.z; xy[3]   = v4.w;
+        xy[4]   = v5.x; xy[5]   = v5.y; xy[6]   = v5.z; xy[7]   = v5.w;
+        fe8_neg_canon(nx, x);
+        fe8_neg_canon(nxy, xy);
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            h->X[k] = neg ? nx[k]  : x[k];
+            h->T[k] = neg ? nxy[k] : xy[k];
         }
-        /* Half-scaled entries: ypx-ymx = x, ypx+ymx = y, Z = 1, T = x*y! */
-        fe8_sub(h->X, ypx, ymx);
-        fe8_add(h->Y, ypx, ymx);
         fe8_1(h->Z);
-        fe8_mul(h->T, h->X, h->Y);
     } else {
         fe8_0(h->X); fe8_1(h->Y); fe8_1(h->Z); fe8_0(h->T);
     }
@@ -884,20 +892,32 @@ __global__ void normalize_comb_table8(const ge8_niels *table, ge8_comb_table *ou
     fe8_invert(inv, z2);
     fe8_mul(ypx, p->ypx, inv);
     fe8_mul(ymx, p->ymx, inv);
-    fe8_mul(t2d, p->t2d, inv);
 
-    uint32_t c_ypx[8], c_ymx[8], c_t2d[8];
-    fe8_canon(c_ypx, ypx);
-    fe8_canon(c_ymx, ymx);
-    fe8_canon(c_t2d, t2d);
+    uint32_t c0[8], c1[8], c2[8];
+    if (i < COMB_POS) {
+        /* Window 0 only initializes the accumulator, so store (x, y, x*y)
+           directly in (ypx, ymx, t2d) to eliminate the Window-0 fe8_mul. */
+        fe8 x, y, xy;
+        fe8_sub(x, ypx, ymx);
+        fe8_add(y, ypx, ymx);
+        fe8_mul(xy, x, y);
+        fe8_canon(c0, x);
+        fe8_canon(c1, y);
+        fe8_canon(c2, xy);
+    } else {
+        fe8_mul(t2d, p->t2d, inv);
+        fe8_canon(c0, ypx);
+        fe8_canon(c1, ymx);
+        fe8_canon(c2, t2d);
+    }
 
     ge8_affine_entry ent;
-    ent.ypx0 = make_uint4(c_ypx[0], c_ypx[1], c_ypx[2], c_ypx[3]);
-    ent.ypx1 = make_uint4(c_ypx[4], c_ypx[5], c_ypx[6], c_ypx[7]);
-    ent.ymx0 = make_uint4(c_ymx[0], c_ymx[1], c_ymx[2], c_ymx[3]);
-    ent.ymx1 = make_uint4(c_ymx[4], c_ymx[5], c_ymx[6], c_ymx[7]);
-    ent.t2d0 = make_uint4(c_t2d[0], c_t2d[1], c_t2d[2], c_t2d[3]);
-    ent.t2d1 = make_uint4(c_t2d[4], c_t2d[5], c_t2d[6], c_t2d[7]);
+    ent.ypx0 = make_uint4(c0[0], c0[1], c0[2], c0[3]);
+    ent.ypx1 = make_uint4(c0[4], c0[5], c0[6], c0[7]);
+    ent.ymx0 = make_uint4(c1[0], c1[1], c1[2], c1[3]);
+    ent.ymx1 = make_uint4(c1[4], c1[5], c1[6], c1[7]);
+    ent.t2d0 = make_uint4(c2[0], c2[1], c2[2], c2[3]);
+    ent.t2d1 = make_uint4(c2[4], c2[5], c2[6], c2[7]);
     out->entries[i] = ent;
 }
 
