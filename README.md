@@ -50,13 +50,15 @@ If you don't have a GPU, consider using [vast.ai](https://cloud.vast.ai/?ref_id=
 
 ## Usage
 
-vanity grinds three kinds of vanity output. All three share the same mining flags (`--num-cpus`, `--num-gpus`, `--count`, and for pattern grinds `--max-count`) described in [Common options](#common-options).
+vanity grinds five kinds of vanity output. All five share the same mining flags (`--num-cpus`, `--num-gpus`, `--count`, and for pattern grinds `--max-count`) described in [Common options](#common-options).
 
 | Command | Produces | How the address is derived | Speed |
 | --- | --- | --- | --- |
 | [`grind`](#grind-a-vanity-seed) | a **seed** for `CreateAccountWithSeed` | `base58(SHA256(base ‖ seed ‖ owner))` | fastest (SHA-256 only) |
 | [`grind-keypair`](#grind-a-vanity-keypair) | an **ed25519 keypair** | `base58(ed25519_pubkey(seed))` | slower (ed25519 per attempt) |
 | [`grind-doppler`](#grind-a-doppler-keypair) | an **ed25519 keypair** with sign-extendable segments | `ed25519_pubkey(seed)`, matched on bytes | slower (ed25519 per attempt) |
+| [`grind-mldsa44`](#grind-a-vanity-ml-dsa-44-keypair) | a post-quantum **ML-DSA-44 seed** (SIMD-0759) | `base58(PDA("typed-signer" ‖ 0x01 ‖ SHA256(pk), bump))` | fast (256 bumps per keygen by default) |
+| [`grind-mldsa44-doppler`](#grind-a-doppler-ml-dsa-44-keypair) | an **ML-DSA-44 seed** with sign-extendable segments | SIMD-0759 typed-signer address, matched on bytes | fast (256 bumps per keygen by default) |
 
 Run `vanity <command> --help` for the full flag list.
 
@@ -194,18 +196,50 @@ doppler: 1/4 sign-extendable segment(s)
   ...
 ```
 
+### Grind a vanity ML-DSA-44 keypair
+
+`grind-mldsa44` searches FIPS 204 **ML-DSA-44** (`KeyGen_internal(ξ)`) keypairs whose Solana SIMD-0759 **typed-signer address** matches any `--pattern` (same `Prefix...Suffix` syntax as `grind`):
+
+```text
+pk_hash = SHA256(pk[0..1312])
+address = SHA256("typed-signer" ‖ 0x01 ‖ pk_hash ‖ bump ‖ 0x00*32 ‖ "ProgramDerivedAddress")
+```
+
+where `address` must be **off the Ed25519 curve** (a valid PDA).
+
+- **Default (non-canonical — any off-curve bump `0..=255`)**: sweeps all 256 bumps per ML-DSA-44 keygen (~128 valid off-curve addresses per keygen), making it **~2.5× faster time-to-find than Ed25519 `grind-keypair`** on an RTX 4090.
+- **Canonical (`--canonical-bump`)**: requires the largest valid off-curve bump (wallet-preferred, ~1 valid address per keygen).
+
+```bash
+vanity grind-mldsa44 --pattern cavey...
+vanity grind-mldsa44 --pattern Cavey...CooL --case-insensitive
+vanity grind-mldsa44 --pattern cavey... --canonical-bump
+```
+
+On a match it prints the address, `bump`, whether the bump is canonical, and writes the 32-byte FIPS 204 seed `ξ` as a flat JSON byte array to `./<ADDRESS>.json` (mode `0600`).
+
+### Grind a doppler ML-DSA-44 keypair
+
+`grind-mldsa44-doppler` searches ML-DSA-44 keypairs whose SIMD-0759 typed-signer address contains at least `--segments N` (`1..=4`) sign-extendable 32-bit segments (same segment rules as `grind-doppler`), with optional `--canonical-bump`:
+
+```bash
+vanity grind-mldsa44-doppler --segments 1
+vanity grind-mldsa44-doppler --segments 1 --canonical-bump
+```
+
 ### Common options
 
 | Flag | Applies to | Default | Meaning |
 | --- | --- | --- | --- |
 | `--num-cpus <N>` | all | `0` (= all logical cores) | CPU mining threads |
 | `--num-gpus <N>` | all (GPU builds only) | all detected | GPUs to mine on |
-| `--count <N>` | `grind`, `grind-keypair` | `1` | stop once **every** `--pattern` has N matches |
-| `--max-count <N>` | `grind`, `grind-keypair` | `--count` | keep saving each `--pattern` up to N while waiting; then drop that kind from the search |
-| `--count <N>` | `grind-doppler` | `1` | stop after N matching keypairs |
-| `--case-insensitive` | `grind`, `grind-keypair` | off | match patterns ignoring case |
-| `--pattern` | `grind`, `grind-keypair` | — | repeatable `Prefix...Suffix` / `Prefix...` / `...Suffix`; a hit matches any unfilled kind |
-| `--segments <1-4>` | `grind-doppler` | `1` | sign-extendable segments required |
+| `--count <N>` | `grind`, `grind-keypair`, `grind-mldsa44` | `1` | stop once **every** `--pattern` has N matches |
+| `--max-count <N>` | `grind`, `grind-keypair`, `grind-mldsa44` | `--count` | keep saving each `--pattern` up to N while waiting; then drop that kind from the search |
+| `--count <N>` | `grind-doppler`, `grind-mldsa44-doppler` | `1` | stop after N matching keypairs |
+| `--case-insensitive` | `grind`, `grind-keypair`, `grind-mldsa44` | off | match patterns ignoring case |
+| `--pattern` | `grind`, `grind-keypair`, `grind-mldsa44` | — | repeatable `Prefix...Suffix` / `Prefix...` / `...Suffix`; a hit matches any unfilled kind |
+| `--segments <1-4>` | `grind-doppler`, `grind-mldsa44-doppler` | `1` | sign-extendable segments required |
+| `--canonical-bump` | `grind-mldsa44`, `grind-mldsa44-doppler` | off | require the largest off-curve PDA bump instead of any valid bump in `0..=255` |
 
 To run purely on CPU (no GPU), build without a GPU feature, or pass `--num-gpus 0`.
 
@@ -227,6 +261,22 @@ Approximate single-device throughput:
 Metal keypair throughput is `grind-doppler` on this machine (`--num-gpus 1 --num-cpus 1`): about 36M keys/s, versus about 13M keys/s for the OpenCL backend on the same GPU. The kernel is a width-12 affine comb stored as 128-byte records (one cache line per table entry). `fe_mul`, `fe_sq`, and the 32-byte SHA-512 stay real calls so their temporaries do not spill the comb.
 
 `grind` is far faster because each attempt is just a SHA-256 hash. Keypair modes (`grind-keypair`/`grind-doppler`) perform full sha512 and ed25519 scalar multiplication per attempt. Throughput scales roughly linearly with `--num-gpus`.
+
+#### ML-DSA-44 (`grind-mldsa44` / `grind-mldsa44-doppler`)
+
+Approximate single-device throughput (**non-canonical** is the default mode sweeping all 256 bumps per keygen; ~50% of bumps are off-curve valid addresses, so effective valid-address rate is half the raw bump hash rate):
+
+| Backend | Device | non-canonical (raw / valid addr/s) | canonical (keygens/s) |
+| --- | --- | --- | --- |
+| CUDA | RTX 4090 | ~4.45 B / ~2.23 B | ~25.7 M |
+| CPU (AVX2 + SHA-NI) | AMD EPYC 7532 (30 threads) | ~170 M / ~85 M | ~1.04 M |
+| CPU (AVX-512) | TODO | TODO | TODO |
+| CPU (SSE) | TODO | TODO | TODO |
+| CPU (NEON) | TODO | TODO | TODO |
+| Metal | TODO | TODO | TODO |
+| OpenCL | TODO | TODO | TODO |
+
+On an RTX 4090, `grind-mldsa44` in default non-canonical mode (~2.23 B valid off-curve addresses/s/GPU) is ~2.5× faster time-to-find than Ed25519 `grind-keypair` (~887 M keys/s/GPU) because each ML-DSA-44 keygen amortizes across all 256 PDA bumps. On 2× RTX 4090 + 30× EPYC 7532 CPUs, sustained throughput reaches ~9.1 B raw addr/s (non-canonical) and ~52.5 M keygens/s (`--canonical-bump`).
 
 
 ## Acknowledgements, External Libraries
