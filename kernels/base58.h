@@ -22,12 +22,120 @@ extern __constant__ uint8_t d_suffix_len[VANITY_MAX_PATTERNS];
 extern __constant__ uint8_t d_prefix[VANITY_MAX_PATTERNS][VANITY_MAX_PATTERN_LEN];
 extern __constant__ uint8_t d_suffix[VANITY_MAX_PATTERNS][VANITY_MAX_PATTERN_LEN];
 
+/* Fast-reject base58 filter uploaded to __constant__ memory.
+   mode 0: disabled (always fall through to exact matcher)
+   mode 1: prefix 32-bit intervals on state[0] (d_ff_count <= 16)
+   mode 2: suffix mod 58^m (m <= 4) with magic multiply (d_ff_count <= 16 targets)
+   mode 3: multi-pattern suffix mod 58 64-bit bitmask */
+#define VANITY_FF_MAX 16
+extern __constant__ uint32_t d_ff_mode;
+extern __constant__ uint32_t d_ff_count;
+extern __constant__ uint32_t d_ff_lo[VANITY_FF_MAX];
+extern __constant__ uint32_t d_ff_span[VANITY_FF_MAX];
+extern __constant__ uint32_t d_ff_suf_w[8];
+extern __constant__ uint32_t d_ff_suf_mod;
+extern __constant__ uint64_t d_ff_suf_magic;
+extern __constant__ uint64_t d_ff_suf58_mask;
+
 #ifdef __cplusplus
-extern "C"
+extern "C" {
 #endif
 void vanity_upload_pattern_table(const uint8_t *blob, uint64_t blob_len);
+void vanity_upload_fast_filter(const uint8_t *blob, uint64_t blob_len, bool case_insensitive);
+#ifdef __cplusplus
+}
+#endif
 
 __device__ ulong fd_base58_encode_32(uint8_t *bytes, uint8_t *out, bool case_insensitive);
+
+/* Fast-reject on state[0] alone (only valid when d_ff_mode == 1). */
+static __device__ __forceinline__ bool vanity_ff_check_prefix32(uint w0)
+{
+    uint32_t n = d_ff_count;
+    if (n == 1)
+        return (w0 - d_ff_lo[0]) <= d_ff_span[0];
+    if (n == 2)
+        return ((w0 - d_ff_lo[0]) <= d_ff_span[0]) |
+               ((w0 - d_ff_lo[1]) <= d_ff_span[1]);
+    bool ok = false;
+    for (uint32_t i = 0; i < n; ++i)
+        ok |= ((w0 - d_ff_lo[i]) <= d_ff_span[i]);
+    return ok;
+}
+
+/* Fast-reject on all 8 MSB-first words. Returns false only when a match is
+   mathematically impossible; returns true to trigger exact verification. */
+static __device__ __forceinline__ bool vanity_ff_maybe_match(const uint state[8])
+{
+    uint32_t mode = d_ff_mode;
+    if (mode == 1) {
+        return vanity_ff_check_prefix32(state[0]);
+    }
+    if (mode == 2 || mode == 3) {
+        uint64_t acc = (uint64_t)state[7];
+        acc += (uint64_t)state[6] * (uint64_t)d_ff_suf_w[6];
+        acc += (uint64_t)state[5] * (uint64_t)d_ff_suf_w[5];
+        acc += (uint64_t)state[4] * (uint64_t)d_ff_suf_w[4];
+        acc += (uint64_t)state[3] * (uint64_t)d_ff_suf_w[3];
+        acc += (uint64_t)state[2] * (uint64_t)d_ff_suf_w[2];
+        acc += (uint64_t)state[1] * (uint64_t)d_ff_suf_w[1];
+        acc += (uint64_t)state[0] * (uint64_t)d_ff_suf_w[0];
+        uint64_t q = __umul64hi(acc, d_ff_suf_magic);
+        uint32_t M = d_ff_suf_mod;
+        uint64_t r = acc - q * (uint64_t)M;
+        if (r >= (uint64_t)M) r -= (uint64_t)M;
+        uint32_t rem = (uint32_t)r;
+        if (mode == 3) {
+            return ((d_ff_suf58_mask >> rem) & 1ULL) != 0ULL;
+        }
+        uint32_t n = d_ff_count;
+        if (n == 1) return rem == d_ff_lo[0];
+        bool ok = false;
+        for (uint32_t i = 0; i < n; ++i)
+            ok |= (rem == d_ff_lo[i]);
+        return ok;
+    }
+    return true;
+}
+
+/* Sign-agnostic fast-reject directly on canonical little-endian y[0..7]
+   (bit 31 of y[7] == 0). Tests both sign_x == 0 and sign_x == 1 for suffix
+   modes so X * Z^{-1} can be completely skipped on non-matching Ed25519 keys! */
+static __device__ __forceinline__ bool vanity_ff_maybe_match_yonly(const uint32_t yc[8])
+{
+    uint32_t mode = d_ff_mode;
+    if (mode == 1) {
+        return vanity_ff_check_prefix32(__byte_perm(yc[0], 0, 0x0123));
+    }
+    if (mode == 2 || mode == 3) {
+        uint64_t acc = (uint64_t)__byte_perm(yc[7], 0, 0x0123);
+        acc += (uint64_t)__byte_perm(yc[6], 0, 0x0123) * (uint64_t)d_ff_suf_w[6];
+        acc += (uint64_t)__byte_perm(yc[5], 0, 0x0123) * (uint64_t)d_ff_suf_w[5];
+        acc += (uint64_t)__byte_perm(yc[4], 0, 0x0123) * (uint64_t)d_ff_suf_w[4];
+        acc += (uint64_t)__byte_perm(yc[3], 0, 0x0123) * (uint64_t)d_ff_suf_w[3];
+        acc += (uint64_t)__byte_perm(yc[2], 0, 0x0123) * (uint64_t)d_ff_suf_w[2];
+        acc += (uint64_t)__byte_perm(yc[1], 0, 0x0123) * (uint64_t)d_ff_suf_w[1];
+        acc += (uint64_t)__byte_perm(yc[0], 0, 0x0123) * (uint64_t)d_ff_suf_w[0];
+        uint64_t q = __umul64hi(acc, d_ff_suf_magic);
+        uint32_t M = d_ff_suf_mod;
+        uint64_t r = acc - q * (uint64_t)M;
+        if (r >= (uint64_t)M) r -= (uint64_t)M;
+        uint32_t rem0 = (uint32_t)r;
+        uint32_t delta = (M == 58U) ? 12U : 128U;
+        uint32_t rem1 = rem0 + delta;
+        if (rem1 >= M) rem1 -= M;
+        if (mode == 3) {
+            return (((d_ff_suf58_mask >> rem0) | (d_ff_suf58_mask >> rem1)) & 1ULL) != 0ULL;
+        }
+        uint32_t n = d_ff_count;
+        if (n == 1) return (rem0 == d_ff_lo[0]) | (rem1 == d_ff_lo[0]);
+        bool ok = false;
+        for (uint32_t i = 0; i < n; ++i)
+            ok |= (rem0 == d_ff_lo[i]) | (rem1 == d_ff_lo[i]);
+        return ok;
+    }
+    return true;
+}
 
 /* Word-form fused base58 encode + prefix/suffix match with early
    rejection. Caller passes the SHA-256 digest as 8 native uint words

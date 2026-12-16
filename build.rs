@@ -26,20 +26,20 @@ fn build_cuda_libs() {
         .file("kernels/sha256.cu")
         .flag("-cudart=static");
 
-    // Wider tables save curve additions but use more memory. Default 8
-    // (~240M keypairs/s on a 4090); override with VANITY_COMB_WIDTH=5..12.
+    // Wider tables save curve additions but use more memory. Default 16
+    // (~45 MB, fits in RTX 4090 72 MB L2); override with VANITY_COMB_WIDTH=5..16.
     let comb_width = match std::env::var("VANITY_COMB_WIDTH") {
         Ok(spec) if !spec.trim().is_empty() => spec
             .trim()
             .parse::<u8>()
             .expect(
-                "VANITY_COMB_WIDTH must be an integer from 5 through 12",
+                "VANITY_COMB_WIDTH must be an integer from 5 through 16",
             ),
-        _ => 8,
+        _ => 16,
     };
     assert!(
-        (5..=12).contains(&comb_width),
-        "VANITY_COMB_WIDTH must be an integer from 5 through 12"
+        (5..=16).contains(&comb_width),
+        "VANITY_COMB_WIDTH must be an integer from 5 through 16"
     );
     build.flag(format!("-DCOMB_W={comb_width}"));
 

@@ -22,6 +22,15 @@ __constant__ uint8_t d_suffix_len[VANITY_MAX_PATTERNS];
 __constant__ uint8_t d_prefix[VANITY_MAX_PATTERNS][VANITY_MAX_PATTERN_LEN];
 __constant__ uint8_t d_suffix[VANITY_MAX_PATTERNS][VANITY_MAX_PATTERN_LEN];
 
+__constant__ uint32_t d_ff_mode = 0;
+__constant__ uint32_t d_ff_count = 0;
+__constant__ uint32_t d_ff_lo[VANITY_FF_MAX];
+__constant__ uint32_t d_ff_span[VANITY_FF_MAX];
+__constant__ uint32_t d_ff_suf_w[8];
+__constant__ uint32_t d_ff_suf_mod = 1;
+__constant__ uint64_t d_ff_suf_magic = 0;
+__constant__ uint64_t d_ff_suf58_mask = ~0ULL;
+
 extern "C" void vanity_upload_pattern_table(const uint8_t *blob, uint64_t blob_len)
 {
     uint8_t flat[VANITY_PT_SIZE];
@@ -35,6 +44,305 @@ extern "C" void vanity_upload_pattern_table(const uint8_t *blob, uint64_t blob_l
                        VANITY_MAX_PATTERNS * VANITY_MAX_PATTERN_LEN);
     cudaMemcpyToSymbol(d_suffix, flat + VANITY_PT_SUF,
                        VANITY_MAX_PATTERNS * VANITY_MAX_PATTERN_LEN);
+}
+
+/* ─── host exact u256 helpers for fast-reject filter ─────────────────────── */
+
+typedef struct { uint32_t w[8]; } ff_u256; /* big-endian: w[0] = MSB */
+
+static int ff_u256_cmp(const ff_u256 *a, const ff_u256 *b)
+{
+    for (int i = 0; i < 8; ++i) {
+        if (a->w[i] < b->w[i]) return -1;
+        if (a->w[i] > b->w[i]) return 1;
+    }
+    return 0;
+}
+
+static bool ff_u256_mul_u32(const ff_u256 *a, uint32_t m, ff_u256 *out)
+{
+    uint64_t carry = 0;
+    for (int i = 7; i >= 0; --i) {
+        uint64_t prod = (uint64_t)a->w[i] * (uint64_t)m + carry;
+        out->w[i] = (uint32_t)prod;
+        carry = prod >> 32;
+    }
+    return carry != 0; /* true = overflow */
+}
+
+static bool ff_u256_mul_u64(const ff_u256 *a, uint64_t m, ff_u256 *out)
+{
+    /* Split m into lo32 + hi32 * 2^32. */
+    uint32_t mlo = (uint32_t)m;
+    uint32_t mhi = (uint32_t)(m >> 32);
+    uint64_t acc[10] = {0};
+    for (int i = 0; i < 8; ++i) {
+        uint64_t p0 = (uint64_t)a->w[7 - i] * (uint64_t)mlo;
+        acc[i]     += (uint32_t)p0;
+        acc[i + 1] += p0 >> 32;
+        uint64_t p1 = (uint64_t)a->w[7 - i] * (uint64_t)mhi;
+        acc[i + 1] += (uint32_t)p1;
+        acc[i + 2] += p1 >> 32;
+    }
+    uint64_t carry = 0;
+    for (int i = 0; i < 10; ++i) {
+        uint64_t v = acc[i] + carry;
+        acc[i] = (uint32_t)v;
+        carry = v >> 32;
+    }
+    if (carry || acc[8] || acc[9]) return true;
+    for (int i = 0; i < 8; ++i) out->w[7 - i] = (uint32_t)acc[i];
+    return false;
+}
+
+static void ff_u256_sub1(ff_u256 *a)
+{
+    for (int i = 7; i >= 0; --i) {
+        if (a->w[i] > 0) { a->w[i]--; return; }
+        a->w[i] = 0xFFFFFFFFU;
+    }
+}
+
+/* Return all raw base58 indices (0..57) that canonicalize to `canon`. */
+static int ff_expand_canon(uint8_t canon, bool ci, uint8_t out[2])
+{
+    if (!ci) { out[0] = canon; return 1; }
+    static const char alpha_ci[59] =
+        "123456789abcdefghjkLmnpqrstuvwxyzabcdefghijkmnopqrstuvwxyz";
+    char ch = alpha_ci[canon];
+    int n = 0;
+    for (int i = 0; i < 58; ++i) {
+        if (alpha_ci[i] == ch) out[n++] = (uint8_t)i;
+    }
+    return n;
+}
+
+typedef struct { uint32_t lo; uint32_t hi; } ff_iv;
+
+static void ff_add_prefix_intervals(
+    int z, const uint8_t *digits, int m,
+    const ff_u256 pow58[45], const bool pow58_ovf[45],
+    ff_iv *ivs, int *n_ivs, int max_ivs)
+{
+    /* Compute [min_x, max_x] for z leading zero bytes. */
+    ff_u256 min_x = {{0}}, max_x = {{0}};
+    if (z >= 4) {
+        /* state[0] must be 0 */
+        if (*n_ivs < max_ivs) { ivs[*n_ivs].lo = 0; ivs[*n_ivs].hi = 0; (*n_ivs)++; }
+        return;
+    }
+    for (int b = z; b < 32; ++b) max_x.w[b / 4] |= 0xFFU << (24 - 8 * (b % 4));
+    if (m == 0) {
+        /* Prefix is all '1's: X in [0, max_x]. */
+        if (*n_ivs < max_ivs) { ivs[*n_ivs].lo = 0; ivs[*n_ivs].hi = max_x.w[0]; (*n_ivs)++; }
+        return;
+    }
+    /* Exactly z leading zero bytes: byte z is non-zero => X >= 256^(31 - z). */
+    min_x.w[z / 4] |= 1U << (24 - 8 * (z % 4));
+
+    uint64_t qval = 0;
+    for (int i = 0; i < m; ++i) qval = qval * 58ULL + (uint64_t)digits[i];
+
+    for (int L = m; L <= 44; ++L) {
+        int shift = L - m;
+        if (shift >= 45 || pow58_ovf[shift]) break;
+        ff_u256 low;
+        if (ff_u256_mul_u64(&pow58[shift], qval, &low)) break;
+        if (L - 1 < 45 && !pow58_ovf[L - 1]) {
+            if (ff_u256_cmp(&low, &pow58[L - 1]) < 0) low = pow58[L - 1];
+        }
+        ff_u256 high;
+        if (ff_u256_mul_u64(&pow58[shift], qval + 1ULL, &high)) {
+            high = max_x;
+        } else {
+            ff_u256_sub1(&high);
+        }
+        if (ff_u256_cmp(&low, &min_x) < 0) low = min_x;
+        if (ff_u256_cmp(&high, &max_x) > 0) high = max_x;
+        if (ff_u256_cmp(&low, &high) <= 0) {
+            if (*n_ivs < max_ivs) {
+                ivs[*n_ivs].lo = low.w[0];
+                ivs[*n_ivs].hi = high.w[0];
+                (*n_ivs)++;
+            } else {
+                *n_ivs = max_ivs + 1;
+                return;
+            }
+        }
+    }
+}
+
+static void ff_merge_intervals(ff_iv *ivs, int *n_ivs)
+{
+    int n = *n_ivs;
+    for (int i = 0; i < n; ++i)
+        for (int j = i + 1; j < n; ++j)
+            if (ivs[j].lo < ivs[i].lo) { ff_iv t = ivs[i]; ivs[i] = ivs[j]; ivs[j] = t; }
+    int out = 0;
+    for (int i = 0; i < n; ++i) {
+        if (out > 0 && (uint64_t)ivs[i].lo <= (uint64_t)ivs[out - 1].hi + 1ULL) {
+            if (ivs[i].hi > ivs[out - 1].hi) ivs[out - 1].hi = ivs[i].hi;
+        } else {
+            ivs[out++] = ivs[i];
+        }
+    }
+    *n_ivs = out;
+}
+
+extern "C" void vanity_upload_fast_filter(const uint8_t *blob, uint64_t blob_len, bool case_insensitive)
+{
+    uint32_t mode = 0, count = 0;
+    uint32_t lo[VANITY_FF_MAX] = {0}, span[VANITY_FF_MAX] = {0};
+    uint32_t suf_w[8] = {0};
+    uint32_t suf_mod = 1;
+    uint64_t suf_magic = 0;
+    uint64_t suf58_mask = ~0ULL;
+
+    uint8_t flat[VANITY_PT_SIZE];
+    vanity_unpack_patterns(blob, blob_len, flat);
+    uint32_t n_pat = 0;
+    memcpy(&n_pat, flat + VANITY_PT_N, 4);
+    const uint8_t *plens = flat + VANITY_PT_PLEN;
+    const uint8_t *slens = flat + VANITY_PT_SLEN;
+    const uint8_t *prefs = flat + VANITY_PT_PREF;
+    const uint8_t *sufs  = flat + VANITY_PT_SUF;
+
+    bool all_have_prefix = (n_pat > 0);
+    bool all_have_suffix = (n_pat > 0);
+    for (uint32_t pi = 0; pi < n_pat; ++pi) {
+        if (plens[pi] == 0) all_have_prefix = false;
+        if (slens[pi] == 0) all_have_suffix = false;
+    }
+
+    if (all_have_prefix) {
+        ff_u256 pow58[45];
+        bool pow58_ovf[45];
+        memset(pow58, 0, sizeof(pow58));
+        pow58[0].w[7] = 1;
+        pow58_ovf[0] = false;
+        for (int k = 1; k < 45; ++k) {
+            if (pow58_ovf[k - 1]) {
+                pow58_ovf[k] = true;
+            } else {
+                pow58_ovf[k] = ff_u256_mul_u32(&pow58[k - 1], 58U, &pow58[k]);
+            }
+        }
+
+        ff_iv ivs[128];
+        int n_ivs = 0;
+        bool overflowed = false;
+
+        for (uint32_t pi = 0; pi < n_pat && !overflowed; ++pi) {
+            const uint8_t *p = prefs + pi * VANITY_MAX_PATTERN_LEN;
+            int plen = (int)plens[pi];
+            int z = 0;
+            while (z < plen && p[z] == 0) z++;
+            int rem = plen - z;
+            if (rem == 0) {
+                ff_add_prefix_intervals(z, NULL, 0, pow58, pow58_ovf, ivs, &n_ivs, 128);
+            } else if (!case_insensitive) {
+                int m = rem < 9 ? rem : 9;
+                ff_add_prefix_intervals(z, p + z, m, pow58, pow58_ovf, ivs, &n_ivs, 128);
+            } else {
+                /* Expand up to 2 non-'1' chars for CI (<= 4 variants per pattern). */
+                int m = rem < 2 ? rem : 2;
+                uint8_t c0[2], c1[2];
+                int n0 = ff_expand_canon(p[z], true, c0);
+                int n1 = (m >= 2) ? ff_expand_canon(p[z + 1], true, c1) : 1;
+                if (m == 1) c1[0] = 0;
+                for (int i0 = 0; i0 < n0 && !overflowed; ++i0) {
+                    for (int i1 = 0; i1 < n1 && !overflowed; ++i1) {
+                        uint8_t q[2] = { c0[i0], c1[i1] };
+                        ff_add_prefix_intervals(z, q, m, pow58, pow58_ovf, ivs, &n_ivs, 128);
+                        if (n_ivs > 128) overflowed = true;
+                    }
+                }
+            }
+            if (n_ivs > 128) overflowed = true;
+        }
+
+        if (!overflowed && n_ivs > 0) {
+            ff_merge_intervals(ivs, &n_ivs);
+            if (n_ivs <= VANITY_FF_MAX) {
+                mode = 1;
+                count = (uint32_t)n_ivs;
+                for (int i = 0; i < n_ivs; ++i) {
+                    lo[i] = ivs[i].lo;
+                    span[i] = ivs[i].hi - ivs[i].lo;
+                }
+            }
+        }
+    }
+
+    if (mode == 0 && all_have_suffix) {
+        if (n_pat == 1) {
+            const uint8_t *s = sufs;
+            int slen = (int)slens[0];
+            int m = case_insensitive ? (slen < 2 ? slen : 2) : (slen < 4 ? slen : 4);
+            uint32_t M = 1;
+            for (int i = 0; i < m; ++i) M *= 58U;
+
+            uint32_t targets[16];
+            int nt = 0;
+            if (!case_insensitive) {
+                uint32_t val = 0;
+                for (int i = slen - m; i < slen; ++i) val = val * 58U + s[i];
+                targets[nt++] = val;
+            } else {
+                uint8_t c0[2], c1[2];
+                int n0 = ff_expand_canon(s[slen - m], true, c0);
+                int n1 = (m >= 2) ? ff_expand_canon(s[slen - 1], true, c1) : 1;
+                for (int i0 = 0; i0 < n0; ++i0) {
+                    for (int i1 = 0; i1 < n1; ++i1) {
+                        uint32_t val = (m == 1) ? c0[i0] : ((uint32_t)c0[i0] * 58U + c1[i1]);
+                        targets[nt++] = val;
+                    }
+                }
+            }
+
+            if (nt > 0 && nt <= VANITY_FF_MAX) {
+                mode = 2;
+                count = (uint32_t)nt;
+                for (int i = 0; i < nt; ++i) lo[i] = targets[i];
+                suf_mod = M;
+                /* floor(2^64 / M) = (2^64 - 1) / M for M > 1. */
+                suf_magic = (~0ULL) / (uint64_t)M;
+                uint64_t w = 1;
+                for (int i = 7; i >= 0; --i) {
+                    suf_w[i] = (uint32_t)w;
+                    w = (w << 32) % (uint64_t)M;
+                }
+            }
+        } else {
+            /* Multi-pattern suffix-only: 64-bit bitmask over last char (mod 58). */
+            uint64_t mask = 0;
+            for (uint32_t pi = 0; pi < n_pat; ++pi) {
+                const uint8_t *s = sufs + pi * VANITY_MAX_PATTERN_LEN;
+                uint8_t last = s[slens[pi] - 1];
+                uint8_t cs[2];
+                int nc = ff_expand_canon(last, case_insensitive, cs);
+                for (int k = 0; k < nc; ++k) mask |= 1ULL << cs[k];
+            }
+            mode = 3;
+            suf_mod = 58U;
+            suf_magic = (~0ULL) / 58ULL;
+            suf58_mask = mask;
+            uint64_t w = 1;
+            for (int i = 7; i >= 0; --i) {
+                suf_w[i] = (uint32_t)w;
+                w = (w << 32) % 58ULL;
+            }
+        }
+    }
+
+    cudaMemcpyToSymbol(d_ff_mode, &mode, sizeof(mode));
+    cudaMemcpyToSymbol(d_ff_count, &count, sizeof(count));
+    cudaMemcpyToSymbol(d_ff_lo, lo, sizeof(lo));
+    cudaMemcpyToSymbol(d_ff_span, span, sizeof(span));
+    cudaMemcpyToSymbol(d_ff_suf_w, suf_w, sizeof(suf_w));
+    cudaMemcpyToSymbol(d_ff_suf_mod, &suf_mod, sizeof(suf_mod));
+    cudaMemcpyToSymbol(d_ff_suf_magic, &suf_magic, sizeof(suf_magic));
+    cudaMemcpyToSymbol(d_ff_suf58_mask, &suf58_mask, sizeof(suf58_mask));
 }
 
 #define BASE58_INVALID_CHAR ((uint8_t)255)

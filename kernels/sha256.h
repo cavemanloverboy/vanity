@@ -18,6 +18,38 @@ typedef struct
 #ifndef ROTLEFT
 #define ROTLEFT(a, b) (((a) << (b)) | ((a) >> (32 - (b))))
 #endif
+
+#ifdef __CUDA_ARCH__
+static __device__ __forceinline__ WORD vanity_rotr32(WORD x, unsigned int n)
+{
+    return __funnelshift_r(x, x, n);
+}
+static __device__ __forceinline__ WORD vanity_lop3_ch(WORD x, WORD y, WORD z)
+{
+    WORD r;
+    asm("lop3.b32 %0, %1, %2, %3, 0xca;" : "=r"(r) : "r"(x), "r"(y), "r"(z));
+    return r;
+}
+static __device__ __forceinline__ WORD vanity_lop3_maj(WORD x, WORD y, WORD z)
+{
+    WORD r;
+    asm("lop3.b32 %0, %1, %2, %3, 0xe8;" : "=r"(r) : "r"(x), "r"(y), "r"(z));
+    return r;
+}
+static __device__ __forceinline__ WORD vanity_lop3_xor3(WORD x, WORD y, WORD z)
+{
+    WORD r;
+    asm("lop3.b32 %0, %1, %2, %3, 0x96;" : "=r"(r) : "r"(x), "r"(y), "r"(z));
+    return r;
+}
+#define ROTRIGHT(a, b) vanity_rotr32((a), (b))
+#define CH(x, y, z) vanity_lop3_ch((x), (y), (z))
+#define MAJ(x, y, z) vanity_lop3_maj((x), (y), (z))
+#define EP0(x) vanity_lop3_xor3(ROTRIGHT(x, 2), ROTRIGHT(x, 13), ROTRIGHT(x, 22))
+#define EP1(x) vanity_lop3_xor3(ROTRIGHT(x, 6), ROTRIGHT(x, 11), ROTRIGHT(x, 25))
+#define SIG0(x) vanity_lop3_xor3(ROTRIGHT(x, 7), ROTRIGHT(x, 18), ((x) >> 3))
+#define SIG1(x) vanity_lop3_xor3(ROTRIGHT(x, 17), ROTRIGHT(x, 19), ((x) >> 10))
+#else
 #define ROTRIGHT(a, b) (((a) >> (b)) | ((a) << (32 - (b))))
 #define CH(x, y, z) (((x) & (y)) ^ (~(x) & (z)))
 #define MAJ(x, y, z) (((x) & (y)) ^ ((x) & (z)) ^ ((y) & (z)))
@@ -25,6 +57,18 @@ typedef struct
 #define EP1(x) (ROTRIGHT(x, 6) ^ ROTRIGHT(x, 11) ^ ROTRIGHT(x, 25))
 #define SIG0(x) (ROTRIGHT(x, 7) ^ ROTRIGHT(x, 18) ^ ((x) >> 3))
 #define SIG1(x) (ROTRIGHT(x, 17) ^ ROTRIGHT(x, 19) ^ ((x) >> 10))
+#endif
+
+/* One SHA-256 main round with pre-added WK = W[round] + K[round]. */
+#define VANITY_SHA_R_WK(WK)                           \
+    do {                                              \
+        WORD t1 = h + EP1(e) + CH(e, f, g) + (WK);    \
+        WORD t2 = EP0(a) + MAJ(a, b, c);              \
+        h = g; g = f; f = e;                          \
+        e = d + t1;                                   \
+        d = c; c = b; b = a;                          \
+        a = t1 + t2;                                  \
+    } while (0)
 
 /* One SHA-256 main round. K is the round constant, M is W[round]. */
 #define VANITY_SHA_R(K, M)                            \
