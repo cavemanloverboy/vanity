@@ -16,27 +16,20 @@ __device__ unsigned long long count = 0;
 extern __constant__ uint8_t d_match_lut[58];
 
 /* Pre-added SHA-256 block-1 message schedule + K constants (depends only on
-   owner). Saves 64 integer additions per hash. */
+   owner[0..31] + 96-byte padding). Saves 64 integer additions per hash. */
 __constant__ WORD d_sha_W1_K[64];
 
 /* Loop-invariant slots of SHA-256 block-0 message schedule:
-     [0..7]   = byte-swapped `base`  (32 bytes)
-     [12..15] = byte-swapped `owner[0..15]` */
-__constant__ WORD d_sha_W0_fixed[16];
+     [0..7] = byte-swapped `base` (32 bytes) */
+__constant__ WORD d_sha_W0_fixed[8];
 
 /* SHA-256 working state (a..h) after rounds 0..7 of block-0. */
 __constant__ WORD d_sha_state_r7[8];
 
-/* Precomputed round-constant + W[12..15] for block-0 rounds 12..15. */
-__constant__ WORD d_sha_W0_K12_15[4];
+/* Precomputed SIG0(W[1..7]) + W[0..6] for block-0 schedule. */
+__constant__ WORD d_sha_sig0_w0[7];
 
-/* Precomputed SIG0(W[1..7]) + W[0..6] and SIG0(W[12]) for block-0 schedule. */
-__constant__ WORD d_sha_sig0_w0[8];
-
-__constant__ WORD d_sha_sig1_w14;
-__constant__ WORD d_sha_sig1_w15;
-
-/* Alphanumeric charset for 16-byte seeds (62 chars). */
+/* Alphanumeric charset for 32-byte seeds (62 chars). */
 __constant__ uint8_t d_alnum[62] = {
     '0','1','2','3','4','5','6','7','8','9',
     'A','B','C','D','E','F','G','H','I','J','K','L','M',
@@ -83,21 +76,21 @@ static __constant__ WORD D_SHA256_K[64] = {
     0x90BEFFFAU, 0xA4506CEBU, 0xBEF9A3F7U, 0xC67178F2U
 };
 
-/* Slow-path exact verification from raw seed_words[0..3]. Recomputes full
-   SHA-256 + exact base58 only on the tiny fraction of hashes that pass the
-   fast filter, so s1..s7 and raw_base58[45] stay completely out of the hot loop. */
+/* Slow-path exact verification from raw 32-byte seed words sw[0..6] || w15.
+   Recomputes full SHA-256 + exact base58 only on the tiny fraction of hashes
+   that pass the fast filter, keeping s1..s7 and raw_base58[45] out of the hot loop. */
 template<bool MULTI>
 static __device__ __noinline__ bool vanity_grind_slow_verify_seed(
-    WORD sw0, WORD sw1, WORD sw2, WORD sw3,
+    const WORD sw_prefix[7], WORD w15,
     const uint8_t *target, ulong target_len,
     const uint8_t *suffix, ulong suffix_len)
 {
     WORD W[16];
 #pragma unroll
     for (int i = 0; i < 8; ++i) W[i] = d_sha_W0_fixed[i];
-    W[8] = sw0; W[9] = sw1; W[10] = sw2; W[11] = sw3;
-    W[12] = d_sha_W0_fixed[12]; W[13] = d_sha_W0_fixed[13];
-    W[14] = d_sha_W0_fixed[14]; W[15] = d_sha_W0_fixed[15];
+#pragma unroll
+    for (int i = 0; i < 7; ++i) W[8 + i] = sw_prefix[i];
+    W[15] = w15;
 
     WORD a = 0x6a09e667U, b = 0xbb67ae85U, c = 0x3c6ef372U, d = 0xa54ff53aU;
     WORD e = 0x510e527fU, f = 0x9b05688cU, g = 0x1f83d9abU, h = 0x5be0cd19U;
@@ -247,8 +240,8 @@ extern "C" void* gpu_grind_init(
 
     cudaStreamCreate(&ctx->stream);
 
-    // Buffer: [seed:32] [base:32] [owner:32] [pat_len:8] [patterns:N] [out:16]
-    uint64_t buf_size = 32 + 32 + 32 + 8 + patterns_len + 16;
+    // Buffer: [seed:32] [base:32] [owner:32] [pat_len:8] [patterns:N] [out:32]
+    uint64_t buf_size = 32 + 32 + 32 + 8 + patterns_len + 32;
     ctx->out_offset = 32 + 32 + 32 + 8 + patterns_len;
 
     err = cudaMalloc((void**)&ctx->d_buffer, buf_size);
@@ -282,14 +275,15 @@ extern "C" void* gpu_grind_init(
 
     cudaMemcpyToSymbol(d_match_lut, host_match_lut, sizeof(host_match_lut));
 
-    /* Precompute SHA-256 block-1 message schedule + K[i] from owner. */
+    /* Precompute SHA-256 block-1 message schedule + K[i] from owner[0..31]
+       for 96-byte message (base:32 || seed:32 || owner:32 -> 768 bits). */
     {
         BYTE b1[64];
         memset(b1, 0, sizeof(b1));
-        memcpy(b1, owner + 16, 16);
-        b1[16] = (BYTE)0x80;
-        b1[62] = (BYTE)0x02;
-        b1[63] = (BYTE)0x80;
+        memcpy(b1, owner, 32);
+        b1[32] = (BYTE)0x80;
+        b1[62] = (BYTE)0x03; /* 768 = 0x0300 */
+        b1[63] = (BYTE)0x00;
 
         WORD host_W1[64];
         WORD host_W1_K[64];
@@ -307,37 +301,19 @@ extern "C" void* gpu_grind_init(
         cudaMemcpyToSymbol(d_sha_W1_K, host_W1_K, sizeof(host_W1_K));
     }
 
-    /* Precompute loop-invariant slots of SHA-256 block-0 and helper terms. */
+    /* Precompute loop-invariant slots of SHA-256 block-0 (base[0..31]) and state after round 7. */
     {
-        WORD host_W0[16] = {0};
+        WORD host_W0[8];
         for (int i = 0; i < 8; ++i) {
             host_W0[i] = ((WORD)base[4*i    ] << 24) | ((WORD)base[4*i + 1] << 16)
                        | ((WORD)base[4*i + 2] <<  8) | ((WORD)base[4*i + 3]      );
         }
-        for (int i = 0; i < 4; ++i) {
-            host_W0[12 + i] = ((WORD)owner[4*i    ] << 24) | ((WORD)owner[4*i + 1] << 16)
-                            | ((WORD)owner[4*i + 2] <<  8) | ((WORD)owner[4*i + 3]      );
-        }
         cudaMemcpyToSymbol(d_sha_W0_fixed, host_W0, sizeof(host_W0));
 
-        WORD w0_k12_15[4] = {
-            host_W0[12] + HOST_SHA256_K[12],
-            host_W0[13] + HOST_SHA256_K[13],
-            host_W0[14] + HOST_SHA256_K[14],
-            host_W0[15] + HOST_SHA256_K[15]
-        };
-        cudaMemcpyToSymbol(d_sha_W0_K12_15, w0_k12_15, sizeof(w0_k12_15));
-
-        WORD sig0_w0[8];
+        WORD sig0_w0[7];
         for (int i = 0; i < 7; ++i)
             sig0_w0[i] = SIG0(host_W0[i + 1]) + host_W0[i];
-        sig0_w0[7] = SIG0(host_W0[12]);
         cudaMemcpyToSymbol(d_sha_sig0_w0, sig0_w0, sizeof(sig0_w0));
-
-        WORD s1_14 = SIG1(host_W0[14]);
-        WORD s1_15 = SIG1(host_W0[15]);
-        cudaMemcpyToSymbol(d_sha_sig1_w14, &s1_14, sizeof(WORD));
-        cudaMemcpyToSymbol(d_sha_sig1_w15, &s1_15, sizeof(WORD));
 
         WORD a = 0x6a09e667U, b = 0xbb67ae85U, c = 0x3c6ef372U, d = 0xa54ff53aU;
         WORD e = 0x510e527fU, f = 0x9b05688cU, g = 0x1f83d9abU, h = 0x5be0cd19U;
@@ -345,8 +321,8 @@ extern "C" void* gpu_grind_init(
         VANITY_SHA_R(0xB5C0FBCFU, host_W0[2]); VANITY_SHA_R(0xE9B5DBA5U, host_W0[3]);
         VANITY_SHA_R(0x3956C25BU, host_W0[4]); VANITY_SHA_R(0x59F111F1U, host_W0[5]);
         VANITY_SHA_R(0x923F82A4U, host_W0[6]); VANITY_SHA_R(0xAB1C5ED5U, host_W0[7]);
-        WORD host_state_r7[8] = {a, b, c, d, e, f, g, h};
-        cudaMemcpyToSymbol(d_sha_state_r7, host_state_r7, sizeof(host_state_r7));
+        WORD sr7[8] = { a, b, c, d, e, f, g, h };
+        cudaMemcpyToSymbol(d_sha_state_r7, sr7, sizeof(sr7));
     }
 
     return (void *)ctx;
@@ -365,7 +341,7 @@ extern "C" void gpu_grind_launch(void *opaque, uint8_t *seed)
     cudaSetDevice(ctx->device_id);
 
     cudaMemcpy(ctx->d_buffer, seed, 32, cudaMemcpyHostToDevice);
-    cudaMemset(ctx->d_buffer + ctx->out_offset, 0, 16);
+    cudaMemset(ctx->d_buffer + ctx->out_offset, 0, 32);
 
     int zero = 0;
     unsigned long long zero_ull = 0;
@@ -407,13 +383,13 @@ extern "C" int gpu_grind_query(void *opaque)
     return cudaStreamQuery(ctx->stream) == cudaSuccess ? 1 : 0;
 }
 
-// out layout: [seed:16] [count:8]
+// out layout: [seed:32] [count:8]
 extern "C" void gpu_grind_read(void *opaque, uint8_t *out)
 {
     GpuGrindCtx *ctx = (GpuGrindCtx *)opaque;
     cudaSetDevice(ctx->device_id);
-    cudaMemcpy(out, ctx->d_buffer + ctx->out_offset, 16, cudaMemcpyDeviceToHost);
-    cudaMemcpyFromSymbol(out + 16, count, 8, 0, cudaMemcpyDeviceToHost);
+    cudaMemcpy(out, ctx->d_buffer + ctx->out_offset, 32, cudaMemcpyDeviceToHost);
+    cudaMemcpyFromSymbol(out + 32, count, 8, 0, cudaMemcpyDeviceToHost);
 }
 
 extern "C" void gpu_grind_destroy(void *opaque)
@@ -434,14 +410,17 @@ extern "C" void gpu_grind_destroy(void *opaque)
 #define SHA_R_ROLL(K, I) \
     do { WORD _wi = ROLL_W(I); VANITY_SHA_R((K), _wi); } while (0)
 
-/* Block-uniform precomputed state after block-0 rounds 0..10 and schedule
-   constants for W[16..26]. Stored in __shared__ (88 bytes/block -> broadcast
-   reads, zero per-thread register pressure!). */
+/* Block-uniform precomputed state after block-0 rounds 0..14 (plus hoisted
+   round-15 terms) and schedule constants for W[16..31]. Because only W[15]
+   varies across a block's 32-byte seeds, all 16 rounds 0..15 collapse to
+   3 adds and W[16,18,20] are 100% constant. */
 struct GrindBlockPrecomp {
-    WORD sw0, sw1, sw2;
-    WORD sr10[7]; /* a..g after round 10; h is folded into r11_t1_base */
-    WORD r11_t1_base, r11_t2;
-    WORD w16, w17, c18, w19, c20, w21, c22, w23, c24, c25, c26;
+    WORD sw[7];       /* seed[0..27] = W[8..14] */
+    WORD sr14[7];     /* a..g after round 14; h is folded into r15_t1_base */
+    WORD r15_t1_base, r15_t2;
+    WORD w16, c17, w18, c19, w20, c21, c22, c23;
+    WORD c24, c25, c26, c27, c28, c29, c31;
+    WORD w16_k16, w18_k18, w20_k20;
     int stop;
 };
 
@@ -477,8 +456,9 @@ vanity_search(uint8_t *buffer, uint64_t stride, unsigned long long max_ns)
     }
     __syncthreads();
 
-    /* Each thread owns a distinct (d3, d2) slice in 'A'..'P' x 'A'..'P' (up to 256 threads),
-       and sweeps (d1, d0) across 'A'..'Z' x 'A'..'Z' (676 hashes) per outer block re-seed. */
+    /* Each thread owns a distinct (d3, d2) slice in 'A'..'P' x 'A'..'P' for the
+       last 4 bytes of the 32-byte seed (W[15]), sweeping (d1, d0) across 'A'..'Z'
+       x 'A'..'Z' (676 hashes) per outer block re-seed. */
     const WORD my_hi = ((0x41U + ((threadIdx.x >> 4) & 15U)) << 24)
                      | ((0x41U + (threadIdx.x & 15U)) << 16);
 
@@ -496,48 +476,57 @@ vanity_search(uint8_t *buffer, uint64_t stride, unsigned long long max_ns)
                 if (outer > 0) {
                     grind_sha256_40(sh_rng, (uint64_t)outer, sh_rng);
                 }
-                WORD sw0 = ((WORD)d_alnum[sh_rng[0]  % 62] << 24)
-                         | ((WORD)d_alnum[sh_rng[1]  % 62] << 16)
-                         | ((WORD)d_alnum[sh_rng[2]  % 62] <<  8)
-                         | ((WORD)d_alnum[sh_rng[3]  % 62]      );
-                WORD sw1 = ((WORD)d_alnum[sh_rng[4]  % 62] << 24)
-                         | ((WORD)d_alnum[sh_rng[5]  % 62] << 16)
-                         | ((WORD)d_alnum[sh_rng[6]  % 62] <<  8)
-                         | ((WORD)d_alnum[sh_rng[7]  % 62]      );
-                WORD sw2 = ((WORD)d_alnum[sh_rng[8]  % 62] << 24)
-                         | ((WORD)d_alnum[sh_rng[9]  % 62] << 16)
-                         | ((WORD)d_alnum[sh_rng[10] % 62] <<  8)
-                         | ((WORD)d_alnum[sh_rng[11] % 62]      );
-                sh.sw0 = sw0; sh.sw1 = sw1; sh.sw2 = sw2;
+                WORD sw[7];
+#pragma unroll
+                for (int k = 0; k < 7; ++k) {
+                    sw[k] = ((WORD)d_alnum[sh_rng[4*k    ] % 62] << 24)
+                          | ((WORD)d_alnum[sh_rng[4*k + 1] % 62] << 16)
+                          | ((WORD)d_alnum[sh_rng[4*k + 2] % 62] <<  8)
+                          | ((WORD)d_alnum[sh_rng[4*k + 3] % 62]      );
+                    sh.sw[k] = sw[k];
+                }
 
                 WORD a = d_sha_state_r7[0], b = d_sha_state_r7[1];
                 WORD c = d_sha_state_r7[2], d = d_sha_state_r7[3];
                 WORD e = d_sha_state_r7[4], f = d_sha_state_r7[5];
                 WORD g = d_sha_state_r7[6], h = d_sha_state_r7[7];
-                VANITY_SHA_R(0xD807AA98U, sw0);
-                VANITY_SHA_R(0x12835B01U, sw1);
-                VANITY_SHA_R(0x243185BEU, sw2);
-                sh.sr10[0] = a; sh.sr10[1] = b; sh.sr10[2] = c; sh.sr10[3] = d;
-                sh.sr10[4] = e; sh.sr10[5] = f; sh.sr10[6] = g;
-                /* Hoist all w11-independent parts of Round 11 (saves 15 ALU ops/hash!). */
-                sh.r11_t1_base = h + EP1(e) + CH(e, f, g) + 0x550C7DC3U;
-                sh.r11_t2      = EP0(a) + MAJ(a, b, c);
+                VANITY_SHA_R(0xD807AA98U, sw[0]); /* r8  */
+                VANITY_SHA_R(0x12835B01U, sw[1]); /* r9  */
+                VANITY_SHA_R(0x243185BEU, sw[2]); /* r10 */
+                VANITY_SHA_R(0x550C7DC3U, sw[3]); /* r11 */
+                VANITY_SHA_R(0x72BE5D74U, sw[4]); /* r12 */
+                VANITY_SHA_R(0x80DEB1FEU, sw[5]); /* r13 */
+                VANITY_SHA_R(0x9BDC06A7U, sw[6]); /* r14 */
 
-                WORD w16 = d_sha_sig1_w14 + sw1 + d_sha_sig0_w0[0];
-                WORD w17 = d_sha_sig1_w15 + sw2 + d_sha_sig0_w0[1];
-                WORD c18 = SIG1(w16) + d_sha_sig0_w0[2];
-                WORD w19 = SIG1(w17) + d_sha_W0_fixed[12] + d_sha_sig0_w0[3];
-                WORD c20 = d_sha_W0_fixed[13] + d_sha_sig0_w0[4];
-                WORD w21 = SIG1(w19) + d_sha_W0_fixed[14] + d_sha_sig0_w0[5];
-                WORD c22 = d_sha_W0_fixed[15] + d_sha_sig0_w0[6];
-                WORD w23 = SIG1(w21) + w16 + SIG0(sw0) + d_sha_W0_fixed[7];
-                WORD c24 = w17 + SIG0(sw1) + sw0;
-                WORD c25 = SIG1(w23) + SIG0(sw2) + sw1;
-                WORD c26 = w19 + sw2;
+                sh.sr14[0] = a; sh.sr14[1] = b; sh.sr14[2] = c; sh.sr14[3] = d;
+                sh.sr14[4] = e; sh.sr14[5] = f; sh.sr14[6] = g;
+                /* Hoist all w15-independent parts of Round 15 (K[15] = 0xC19BF174). */
+                sh.r15_t1_base = h + EP1(e) + CH(e, f, g) + 0xC19BF174U;
+                sh.r15_t2      = EP0(a) + MAJ(a, b, c);
 
-                sh.w16 = w16; sh.w17 = w17; sh.c18 = c18; sh.w19 = w19;
-                sh.c20 = c20; sh.w21 = w21; sh.c22 = c22; sh.w23 = w23;
-                sh.c24 = c24; sh.c25 = c25; sh.c26 = c26;
+                WORD w16 = SIG1(sw[6]) + sw[1] + d_sha_sig0_w0[0];
+                WORD c17 = sw[2] + d_sha_sig0_w0[1];
+                WORD w18 = SIG1(w16) + sw[3] + d_sha_sig0_w0[2];
+                WORD c19 = sw[4] + d_sha_sig0_w0[3];
+                WORD w20 = SIG1(w18) + sw[5] + d_sha_sig0_w0[4];
+                WORD c21 = sw[6] + d_sha_sig0_w0[5];
+                WORD c22 = SIG1(w20) + d_sha_sig0_w0[6];
+                WORD c23 = w16 + SIG0(sw[0]) + d_sha_W0_fixed[7];
+                WORD c24 = SIG0(sw[1]) + sw[0];
+                WORD c25 = w18 + SIG0(sw[2]) + sw[1];
+                WORD c26 = SIG0(sw[3]) + sw[2];
+                WORD c27 = w20 + SIG0(sw[4]) + sw[3];
+                WORD c28 = SIG0(sw[5]) + sw[4];
+                WORD c29 = SIG0(sw[6]) + sw[5];
+                WORD c31 = SIG0(w16);
+
+                sh.w16 = w16; sh.c17 = c17; sh.w18 = w18; sh.c19 = c19;
+                sh.w20 = w20; sh.c21 = c21; sh.c22 = c22; sh.c23 = c23;
+                sh.c24 = c24; sh.c25 = c25; sh.c26 = c26; sh.c27 = c27;
+                sh.c28 = c28; sh.c29 = c29; sh.c31 = c31;
+                sh.w16_k16 = w16 + 0xE49B69C1U;
+                sh.w18_k18 = w18 + 0x0FC19DC6U;
+                sh.w20_k20 = w20 + 0x2DE92C6FU;
             }
         }
         __syncthreads();
@@ -547,59 +536,70 @@ vanity_search(uint8_t *buffer, uint64_t stride, unsigned long long max_ns)
         }
         outer++;
 
-        /* Sweep 26 x 26 = 676 hashes per thread in 'A'..'Z' x 'A'..'Z'.
-           All threads execute the exact same 676 iterations in lockstep. */
+        /* Sweep 26 x 26 = 676 hashes per thread in 'A'..'Z' x 'A'..'Z'. */
         for (uint32_t d1 = 0; d1 < 26; ++d1) {
-            WORD base_w11 = my_hi | ((0x41U + d1) << 8) | 0x41U;
+            WORD base_w15 = my_hi | ((0x41U + d1) << 8) | 0x41U;
             for (uint32_t d0 = 0; d0 < 26; ++d0) {
-                WORD w11 = base_w11 + d0;
+                WORD w15 = base_w15 + d0;
 
-                /* Round 11 completed in 3 adds using hoisted r11_t1_base & r11_t2! */
-                WORD t1_r11 = sh.r11_t1_base + w11;
-                WORD a = sh.r11_t2 + t1_r11;
-                WORD b = sh.sr10[0], c = sh.sr10[1], d = sh.sr10[2];
-                WORD e = sh.sr10[3] + t1_r11;
-                WORD f = sh.sr10[4], g = sh.sr10[5], h = sh.sr10[6];
+                /* Rounds 0..15 completed in 3 adds! */
+                WORD t1_r15 = sh.r15_t1_base + w15;
+                WORD a = sh.r15_t2 + t1_r15;
+                WORD b = sh.sr14[0], c = sh.sr14[1], d = sh.sr14[2];
+                WORD e = sh.sr14[3] + t1_r15;
+                WORD f = sh.sr14[4], g = sh.sr14[5], h = sh.sr14[6];
 
+                /* Block-0 rounds 16..31 with just-in-time W[16..31] populating rolling W[0..15]. */
                 WORD W[16];
-                W[0]  = sh.w16;
-                W[1]  = sh.w17;
-                WORD w18 = w11 + sh.c18;
-                W[2]  = w18;
-                W[3]  = sh.w19;
-                WORD w20 = SIG1(w18) + sh.c20;
-                W[4]  = w20;
-                W[5]  = sh.w21;
-                WORD w22 = SIG1(w20) + sh.c22;
-                W[6]  = w22;
-                W[7]  = sh.w23;
-                WORD w24 = SIG1(w22) + sh.c24;
-                W[8]  = w24;
-                WORD w25 = w18 + sh.c25;
-                W[9]  = w25;
-                WORD w26 = SIG1(w24) + SIG0(w11) + sh.c26;
-                W[10] = w26;
-                WORD w27 = SIG1(w25) + w20 + d_sha_sig0_w0[7] + w11;
-                W[11] = w27;
-                W[12] = d_sha_W0_fixed[12];
-                W[13] = d_sha_W0_fixed[13];
-                W[14] = d_sha_W0_fixed[14];
-                W[15] = d_sha_W0_fixed[15];
+                W[0] = sh.w16;
+                VANITY_SHA_R_WK(sh.w16_k16);                                            /* r16 */
 
-                VANITY_SHA_R_WK(d_sha_W0_K12_15[0]);
-                VANITY_SHA_R_WK(d_sha_W0_K12_15[1]);
-                VANITY_SHA_R_WK(d_sha_W0_K12_15[2]);
-                VANITY_SHA_R_WK(d_sha_W0_K12_15[3]);
+                WORD w17 = SIG1(w15) + sh.c17;               W[1] = w17;
+                VANITY_SHA_R(0xEFBE4786U, w17);                                         /* r17 */
 
-                VANITY_SHA_R(0xE49B69C1U, W[0]);  VANITY_SHA_R(0xEFBE4786U, W[1]);
-                VANITY_SHA_R(0x0FC19DC6U, W[2]);  VANITY_SHA_R(0x240CA1CCU, W[3]);
-                VANITY_SHA_R(0x2DE92C6FU, W[4]);  VANITY_SHA_R(0x4A7484AAU, W[5]);
-                VANITY_SHA_R(0x5CB0A9DCU, W[6]);  VANITY_SHA_R(0x76F988DAU, W[7]);
-                VANITY_SHA_R(0x983E5152U, W[8]);  VANITY_SHA_R(0xA831C66DU, W[9]);
-                VANITY_SHA_R(0xB00327C8U, W[10]); VANITY_SHA_R(0xBF597FC7U, W[11]);
+                W[2] = sh.w18;
+                VANITY_SHA_R_WK(sh.w18_k18);                                            /* r18 */
 
-                SHA_R_ROLL(0xC6E00BF3U, 28); SHA_R_ROLL(0xD5A79147U, 29);
-                SHA_R_ROLL(0x06CA6351U, 30); SHA_R_ROLL(0x14292967U, 31);
+                WORD w19 = SIG1(w17) + sh.c19;               W[3] = w19;
+                VANITY_SHA_R(0x240CA1CCU, w19);                                         /* r19 */
+
+                W[4] = sh.w20;
+                VANITY_SHA_R_WK(sh.w20_k20);                                            /* r20 */
+
+                WORD w21 = SIG1(w19) + sh.c21;               W[5] = w21;
+                VANITY_SHA_R(0x4A7484AAU, w21);                                         /* r21 */
+
+                WORD w22 = w15 + sh.c22;                     W[6] = w22;
+                VANITY_SHA_R(0x5CB0A9DCU, w22);                                         /* r22 */
+
+                WORD w23 = SIG1(w21) + sh.c23;               W[7] = w23;
+                VANITY_SHA_R(0x76F988DAU, w23);                                         /* r23 */
+
+                WORD w24 = SIG1(w22) + w17 + sh.c24;         W[8] = w24;
+                VANITY_SHA_R(0x983E5152U, w24);                                         /* r24 */
+
+                WORD w25 = SIG1(w23) + sh.c25;               W[9] = w25;
+                VANITY_SHA_R(0xA831C66DU, w25);                                         /* r25 */
+
+                WORD w26 = SIG1(w24) + w19 + sh.c26;         W[10] = w26;
+                VANITY_SHA_R(0xB00327C8U, w26);                                         /* r26 */
+
+                WORD w27 = SIG1(w25) + sh.c27;               W[11] = w27;
+                VANITY_SHA_R(0xBF597FC7U, w27);                                         /* r27 */
+
+                WORD w28 = SIG1(w26) + w21 + sh.c28;         W[12] = w28;
+                VANITY_SHA_R(0xC6E00BF3U, w28);                                         /* r28 */
+
+                WORD w29 = SIG1(w27) + w22 + sh.c29;         W[13] = w29;
+                VANITY_SHA_R(0xD5A79147U, w29);                                         /* r29 */
+
+                WORD w30 = SIG1(w28) + w23 + SIG0(w15) + sh.sw[6]; W[14] = w30;
+                VANITY_SHA_R(0x06CA6351U, w30);                                         /* r30 */
+
+                WORD w31 = SIG1(w29) + w24 + w15 + sh.c31;   W[15] = w31;
+                VANITY_SHA_R(0x14292967U, w31);                                         /* r31 */
+
+                /* Block-0 rounds 32..63 (only 32 full rolling schedule words!) */
                 SHA_R_ROLL(0x27B70A85U, 32); SHA_R_ROLL(0x2E1B2138U, 33);
                 SHA_R_ROLL(0x4D2C6DFCU, 34); SHA_R_ROLL(0x53380D13U, 35);
                 SHA_R_ROLL(0x650A7354U, 36); SHA_R_ROLL(0x766A0ABBU, 37);
@@ -637,8 +637,6 @@ vanity_search(uint8_t *buffer, uint64_t stride, unsigned long long max_ns)
 
                 bool maybe;
                 if (PREFIX_FAST) {
-                    /* Round 63: only need a_64 = t1 + t2 to form o0 = s0 + a_64!
-                       s1..s7 are completely dead across all 64 rounds of Block 1! */
                     WORD t1 = h + EP1(e) + CH(e, f, g) + d_sha_W1_K[63];
                     WORD t2 = EP0(a) + MAJ(a, b, c);
                     WORD o0 = s0 + (t1 + t2);
@@ -653,20 +651,26 @@ vanity_search(uint8_t *buffer, uint64_t stride, unsigned long long max_ns)
                 }
 
                 if (__builtin_expect(maybe, 0)) {
+                    WORD sw_pre[7];
+#pragma unroll
+                    for (int k = 0; k < 7; ++k) sw_pre[k] = sh.sw[k];
                     bool hit = vanity_grind_slow_verify_seed<MULTI>(
-                        sh.sw0, sh.sw1, sh.sw2, w11,
+                        sw_pre, w15,
                         target, target_len, suffix, suffix_len);
                     if (hit) {
                         if (atomicMax(&done, 1) == 0) {
-                            WORD sw[4] = {sh.sw0, sh.sw1, sh.sw2, w11};
 #pragma unroll
-                            for (int k = 0; k < 4; ++k) {
-                                WORD w = sw[k];
+                            for (int k = 0; k < 7; ++k) {
+                                WORD w = sw_pre[k];
                                 out[4*k    ] = (uint8_t)(w >> 24);
                                 out[4*k + 1] = (uint8_t)(w >> 16);
                                 out[4*k + 2] = (uint8_t)(w >>  8);
                                 out[4*k + 3] = (uint8_t)(w      );
                             }
+                            out[28] = (uint8_t)(w15 >> 24);
+                            out[29] = (uint8_t)(w15 >> 16);
+                            out[30] = (uint8_t)(w15 >>  8);
+                            out[31] = (uint8_t)(w15      );
                         }
                         sh.stop = 1;
                     }

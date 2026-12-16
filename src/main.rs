@@ -1123,7 +1123,14 @@ fn grind(mut args: GrindArgs) {
             thread::Builder::new()
                 .name("gpu_mgr".into())
                 .spawn(move || {
-                    run_gpu_workers::<24>(
+                    const GRIND_OUT_LEN: usize =
+                        if cfg!(any(feature = "opencl", feature = "metal")) {
+                            24
+                        } else {
+                            40
+                        };
+                    const GRIND_SEED_LEN: usize = GRIND_OUT_LEN - 8;
+                    run_gpu_workers::<GRIND_OUT_LEN>(
                         contexts,
                         GpuOps {
                             launch: gpu_grind_launch,
@@ -1138,7 +1145,7 @@ fn grind(mut args: GrindArgs) {
                         |i, out, time_sec| {
                             let reconstructed: [u8; 32] = Sha256::new()
                                 .chain_update(base)
-                                .chain_update(&out[..16])
+                                .chain_update(&out[..GRIND_SEED_LEN])
                                 .chain_update(owner)
                                 .finalize()
                                 .into();
@@ -1157,7 +1164,7 @@ fn grind(mut args: GrindArgs) {
                                     eprintln!(
                                         "out seed = {out:?} -> {}",
                                         core::str::from_utf8(
-                                            &out[..16]
+                                            &out[..GRIND_SEED_LEN]
                                         )
                                         .unwrap()
                                     );
