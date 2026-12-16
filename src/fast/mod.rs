@@ -1,3 +1,4 @@
+pub mod avx2;
 mod check_match;
 mod field;
 mod group;
@@ -260,6 +261,82 @@ unsafe fn grind_thread_simd(
     TOTAL_ATTEMPTS.fetch_add(local, Ordering::Relaxed);
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn keygen_batch_avx2(
+    seeds: &mut [[u8; 32]; BATCH],
+    used: &mut [[u8; 32]; BATCH],
+    pubkeys: &mut [[u8; 32]; BATCH],
+    scratch: &mut avx2::Avx2Scratch,
+) {
+    const GROUPS: usize = BATCH / 4;
+    debug_assert_eq!(BATCH % 4, 0);
+    for g in 0..GROUPS {
+        let base = g * 4;
+        for j in 0..4 {
+            used[base + j] = seeds[base + j];
+        }
+        let chunk: &[[u8; 32]; 4] = (&seeds[base..base + 4])
+            .try_into()
+            .unwrap();
+        let digests = sha512_simd::sha512_4(chunk);
+        let mut scalars = [[0u8; 32]; 4];
+        for j in 0..4 {
+            scalars[j] = clamp(&digests[j]);
+            seeds[base + j].copy_from_slice(&digests[j][32..64]);
+        }
+        scratch.points[g] = avx2::scalarmult4(&scalars);
+    }
+    avx2::batch_compress_scratch(scratch, &mut pubkeys[..]);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn grind_thread_avx2(
+    target: &MatchTargets,
+    min_count: u32,
+    max_count: u32,
+) {
+    check_write_permissions();
+    let mut scratch = avx2::Avx2Scratch::new(BATCH / 4);
+    let mut seeds: [[u8; 32]; BATCH] = [[0u8; 32]; BATCH];
+    for s in seeds.iter_mut() {
+        *s = rand::random();
+    }
+    let mut used = [[0u8; 32]; BATCH];
+    let mut pubkeys = [[0u8; 32]; BATCH];
+    let mut local: u64 = 0;
+
+    loop {
+        if grind_done(min_count) {
+            break;
+        }
+        keygen_batch_avx2(&mut seeds, &mut used, &mut pubkeys, &mut scratch);
+        local += BATCH as u64;
+        if local >= 4096 {
+            TOTAL_ATTEMPTS.fetch_add(local, Ordering::Relaxed);
+            local = 0;
+        }
+        for j in 0..BATCH {
+            let mask = target.match_mask_active(
+                &pubkeys[j],
+                crate::unfilled_mask(max_count),
+            );
+            if mask != 0 && credit_kinds(mask, max_count) {
+                let s = fd_bs58::encode_32(pubkeys[j]);
+                crate::ui_with_match(|| {
+                    eprintln!("match: {s}");
+                    eprintln!("pubkey: {s}");
+                    save_keypair(&used[j], &pubkeys[j], &s);
+                });
+                reseed_lane(&mut seeds[j]);
+            }
+        }
+    }
+    TOTAL_ATTEMPTS.fetch_add(local, Ordering::Relaxed);
+}
+
 #[cfg(target_arch = "aarch64")]
 fn grind_thread_neon(
     target: &MatchTargets,
@@ -391,6 +468,8 @@ pub fn backend_name() -> &'static str {
         "neon (4-lane)"
     } else if simd::available() {
         "avx512-ifma (8-lane)"
+    } else if avx2::available() {
+        "avx2 (4-lane)"
     } else {
         "scalar"
     }
@@ -414,6 +493,10 @@ pub fn run_cpu_workers(
                 if simd::available() {
                     unsafe {
                         grind_thread_simd(target, min_count, max_count)
+                    };
+                } else if avx2::available() {
+                    unsafe {
+                        grind_thread_avx2(target, min_count, max_count)
                     };
                 } else {
                     grind_thread_scalar(target, min_count, max_count);

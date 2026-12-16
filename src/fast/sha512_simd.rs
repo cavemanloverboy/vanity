@@ -199,6 +199,157 @@ pub unsafe fn sha512_8(inputs: &[[u8; 32]; 8]) -> [[u8; 64]; 8] {
     unsafe { out_uninit.assume_init() }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn load_w4(inputs: &[[u8; 32]; 4], word: usize) -> __m256i {
+    _mm256_set_epi64x(
+        be_word(&inputs[3], word) as i64,
+        be_word(&inputs[2], word) as i64,
+        be_word(&inputs[1], word) as i64,
+        be_word(&inputs[0], word) as i64,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub unsafe fn sha512_4(inputs: &[[u8; 32]; 4]) -> [[u8; 64]; 4] {
+    #[inline(always)]
+    unsafe fn rr<const N: i32, const M: i32>(x: __m256i) -> __m256i {
+        _mm256_or_si256(_mm256_srli_epi64::<N>(x), _mm256_slli_epi64::<M>(x))
+    }
+    #[inline(always)]
+    unsafe fn xor3(a: __m256i, b: __m256i, c: __m256i) -> __m256i {
+        _mm256_xor_si256(_mm256_xor_si256(a, b), c)
+    }
+    #[inline(always)]
+    unsafe fn add(a: __m256i, b: __m256i) -> __m256i {
+        _mm256_add_epi64(a, b)
+    }
+    #[inline(always)]
+    unsafe fn ch(e: __m256i, f: __m256i, g: __m256i) -> __m256i {
+        _mm256_xor_si256(_mm256_and_si256(e, f), _mm256_andnot_si256(e, g))
+    }
+    #[inline(always)]
+    unsafe fn maj(a: __m256i, b: __m256i, c: __m256i) -> __m256i {
+        let ab = _mm256_and_si256(a, b);
+        let a_or_b = _mm256_or_si256(a, b);
+        _mm256_or_si256(ab, _mm256_and_si256(c, a_or_b))
+    }
+    #[inline(always)]
+    unsafe fn schedule_word(w: &mut [__m256i; 16], t: usize) -> __m256i {
+        if t >= 16 {
+            let w0 = w[(t - 16) & 15];
+            let w15 = w[(t - 15) & 15];
+            let w7 = w[(t - 7) & 15];
+            let w2 = w[(t - 2) & 15];
+            let s0 = xor3(
+                rr::<1, 63>(w15),
+                rr::<8, 56>(w15),
+                _mm256_srli_epi64::<7>(w15),
+            );
+            let s1 = xor3(
+                rr::<19, 45>(w2),
+                rr::<61, 3>(w2),
+                _mm256_srli_epi64::<6>(w2),
+            );
+            let wt = add(add(w0, s0), add(w7, s1));
+            w[t & 15] = wt;
+            wt
+        } else {
+            w[t & 15]
+        }
+    }
+
+    let mut w = [_mm256_setzero_si256(); 16];
+    w[0] = load_w4(inputs, 0);
+    w[1] = load_w4(inputs, 1);
+    w[2] = load_w4(inputs, 2);
+    w[3] = load_w4(inputs, 3);
+    w[4] = _mm256_set1_epi64x(0x8000000000000000u64 as i64);
+    w[15] = _mm256_set1_epi64x(256);
+
+    let mut a = _mm256_set1_epi64x(IV[0] as i64);
+    let mut b = _mm256_set1_epi64x(IV[1] as i64);
+    let mut c = _mm256_set1_epi64x(IV[2] as i64);
+    let mut d = _mm256_set1_epi64x(IV[3] as i64);
+    let mut e = _mm256_set1_epi64x(IV[4] as i64);
+    let mut f = _mm256_set1_epi64x(IV[5] as i64);
+    let mut g = _mm256_set1_epi64x(IV[6] as i64);
+    let mut h = _mm256_set1_epi64x(IV[7] as i64);
+
+    macro_rules! sha_round {
+        ($t1_extra:expr) => {{
+            let big_s1 = xor3(rr::<14, 50>(e), rr::<18, 46>(e), rr::<41, 23>(e));
+            let ch_v = ch(e, f, g);
+            let t1 = add(add(h, big_s1), add(ch_v, $t1_extra));
+            let big_s0 = xor3(rr::<28, 36>(a), rr::<34, 30>(a), rr::<39, 25>(a));
+            let maj_v = maj(a, b, c);
+            let t2 = add(big_s0, maj_v);
+            h = g;
+            g = f;
+            f = e;
+            e = add(d, t1);
+            d = c;
+            c = b;
+            b = a;
+            a = add(t1, t2);
+        }};
+    }
+
+    // Rounds 0..4: input words w[0..4].
+    for t in 0..4 {
+        let kt = _mm256_set1_epi64x(K[t] as i64);
+        sha_round!(add(kt, w[t]));
+    }
+    // Round 4: w[4] = 0x8000000000000000 folded into K[4].
+    sha_round!(_mm256_set1_epi64x(
+        K[4].wrapping_add(0x8000000000000000u64) as i64
+    ));
+    // Rounds 5..15: w[5..15] == 0, no message word add.
+    for t in 5..15 {
+        sha_round!(_mm256_set1_epi64x(K[t] as i64));
+    }
+    // Round 15: w[15] = 256 folded into K[15].
+    sha_round!(_mm256_set1_epi64x(K[15].wrapping_add(256) as i64));
+
+    // Rounds 16..80: full schedule.
+    for t in 16..80 {
+        let wt = schedule_word(&mut w, t);
+        let kt = _mm256_set1_epi64x(K[t] as i64);
+        sha_round!(add(kt, wt));
+    }
+
+    let state = [
+        add(a, _mm256_set1_epi64x(IV[0] as i64)),
+        add(b, _mm256_set1_epi64x(IV[1] as i64)),
+        add(c, _mm256_set1_epi64x(IV[2] as i64)),
+        add(d, _mm256_set1_epi64x(IV[3] as i64)),
+        add(e, _mm256_set1_epi64x(IV[4] as i64)),
+        add(f, _mm256_set1_epi64x(IV[5] as i64)),
+        add(g, _mm256_set1_epi64x(IV[6] as i64)),
+        add(h, _mm256_set1_epi64x(IV[7] as i64)),
+    ];
+
+    let mut out_uninit = MaybeUninit::<[[u8; 64]; 4]>::uninit();
+    {
+        let out = &mut *out_uninit.as_mut_ptr();
+        for i in 0..8 {
+            let mut lanes = MaybeUninit::<[u64; 4]>::uninit();
+            _mm256_storeu_si256(
+                lanes.as_mut_ptr() as *mut __m256i,
+                state[i],
+            );
+            let lanes = lanes.assume_init_ref();
+            for l in 0..4 {
+                out[l][i * 8..i * 8 + 8]
+                    .copy_from_slice(&lanes[l].to_be_bytes());
+            }
+        }
+    }
+    out_uninit.assume_init()
+}
+
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
     use super::*;
@@ -229,6 +380,26 @@ mod tests {
             }
             let got = unsafe { sha512_8(&ins) };
             for lane in 0..8 {
+                let want: [u8; 64] = Sha512::digest(ins[lane]).into();
+                assert_eq!(got[lane], want, "lane {lane}");
+            }
+        }
+    }
+
+    #[test]
+    fn sha512_4_matches_sha2() {
+        if !crate::fast::avx2::available() {
+            eprintln!("skip: no avx2");
+            return;
+        }
+        let mut st = 0xfeed_face_cafe_babeu64;
+        for _ in 0..1000 {
+            let mut ins = [[0u8; 32]; 4];
+            for x in ins.iter_mut() {
+                *x = rng(&mut st);
+            }
+            let got = unsafe { sha512_4(&ins) };
+            for lane in 0..4 {
                 let want: [u8; 64] = Sha512::digest(ins[lane]).into();
                 assert_eq!(got[lane], want, "lane {lane}");
             }
