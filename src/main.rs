@@ -1831,8 +1831,16 @@ fn grind_mldsa44(mut args: GrindMldsa44Args) {
                     TOTAL_ATTEMPTS.fetch_add(n, Ordering::Relaxed);
                 },
                 |seed, bump, addr, mask| {
-                    if mask != 0 && credit_kinds(mask, max_count) {
-                        let pk_hash = mldsa44::scalar::keygen_pk_hash(seed);
+                    if mask == 0 {
+                        return;
+                    }
+                    let pk_hash = mldsa44::scalar::keygen_pk_hash(seed);
+                    if mldsa44::verify_bump(&pk_hash, bump, mode)
+                        != Some(*addr)
+                    {
+                        return;
+                    }
+                    if credit_kinds(mask, max_count) {
                         let is_canon = mldsa44::verify_bump(
                             &pk_hash,
                             bump,
@@ -2031,10 +2039,16 @@ fn grind_mldsa44_doppler(mut args: Mldsa44DopplerArgs) {
                     TOTAL_ATTEMPTS.fetch_add(n, Ordering::Relaxed);
                 },
                 |seed, bump, addr| {
-                    if doppler_count_segments(addr) >= segments
-                        && credit_kinds(1, target_count)
+                    if doppler_count_segments(addr) < segments {
+                        return;
+                    }
+                    let pk_hash = mldsa44::scalar::keygen_pk_hash(seed);
+                    if mldsa44::verify_bump(&pk_hash, bump, mode)
+                        != Some(*addr)
                     {
-                        let pk_hash = mldsa44::scalar::keygen_pk_hash(seed);
+                        return;
+                    }
+                    if credit_kinds(1, target_count) {
                         let is_canon = mldsa44::verify_bump(
                             &pk_hash,
                             bump,

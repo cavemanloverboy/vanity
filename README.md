@@ -264,19 +264,19 @@ Metal keypair throughput is `grind-doppler` on this machine (`--num-gpus 1 --num
 
 #### ML-DSA-44 (`grind-mldsa44` / `grind-mldsa44-doppler`)
 
-Approximate single-device throughput (**non-canonical** is the default mode sweeping all 256 bumps per keygen; ~50% of bumps are off-curve valid addresses, so effective valid-address rate is half the raw bump hash rate):
+Approximate single-device throughput in **valid (off-curve) addresses/s** (directly comparable to Ed25519 `keypairs/s` above). In default **non-canonical** mode, all 256 PDA bumps are swept per keygen; ~50% of bumps land off-curve, so the valid address rate shown below is half the raw bump hash rate reported by the CLI:
 
-| Backend | Device | non-canonical (raw / valid addr/s) | canonical (keygens/s) |
+| Backend | Device | non-canonical (addresses/s) | canonical (addresses/s) |
 | --- | --- | --- | --- |
-| CUDA | RTX 4090 | ~4.45 B / ~2.23 B | ~25.7 M |
-| CPU (AVX2 + SHA-NI) | AMD EPYC 7532 (30 threads) | ~170 M / ~85 M | ~1.04 M |
-| CPU (AVX-512) | AMD EPYC 9275F (48 threads) | ~1.17 B / ~584 M | ~7.51 M |
-| CPU (SSE) | AMD EPYC 9275F (48 threads, SSE4.1 + SHA-NI) | ~269 M / ~135 M | ~1.35 M |
-| CPU (NEON + SHA-3/SHA-2) | Apple M4 Max (16 threads) | ~166 M / ~83 M | ~1.12 M |
-| Metal | Apple M4 Max (40 GPU cores) | ~454 M / ~227 M | ~2.87 M |
+| CUDA | RTX 4090 | ~2.23 B | ~25.7 M |
+| CPU (AVX2 + SHA-NI) | AMD EPYC 7532 (30 threads) | ~85 M | ~1.04 M |
+| CPU (AVX-512) | AMD EPYC 9275F (48 threads) | ~584 M | ~7.51 M |
+| CPU (SSE) | AMD EPYC 9275F (48 threads, SSE4.1 + SHA-NI) | ~135 M | ~1.35 M |
+| CPU (NEON + SHA-3/SHA-2) | Apple M4 Max (16 threads) | ~83 M | ~1.12 M |
+| Metal | Apple M4 Max (40 GPU cores) | ~227 M | ~2.87 M |
 | OpenCL | TODO | TODO | TODO |
 
-On an RTX 4090, `grind-mldsa44` in default non-canonical mode (~2.23 B valid off-curve addresses/s/GPU) is ~2.5× faster time-to-find than Ed25519 `grind-keypair` (~887 M keys/s/GPU) because each ML-DSA-44 keygen amortizes across all 256 PDA bumps. On 2× RTX 4090 + 30× EPYC 7532 CPUs, sustained throughput reaches ~9.1 B raw addr/s (non-canonical) and ~52.5 M keygens/s (`--canonical-bump`).
+On an RTX 4090, `grind-mldsa44` in default non-canonical mode (~2.23 B addresses/s/GPU) is ~2.5× faster time-to-find than Ed25519 `grind-keypair` (~887 M keys/s/GPU) because each ML-DSA-44 keygen amortizes across all 256 PDA bumps. On 2× RTX 4090 + 30× EPYC 7532 CPUs, sustained throughput reaches ~4.55 B valid addresses/s (non-canonical) and ~52.5 M addresses/s (`--canonical-bump`).
 
 
 ## Acknowledgements, External Libraries
