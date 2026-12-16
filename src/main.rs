@@ -1660,7 +1660,7 @@ fn save_mldsa44_seed(seed: &[u8; 32], addr_str: &str) {
     }
 }
 
-#[cfg(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal")))]
+#[cfg(all(feature = "gpu", any(feature = "metal", not(feature = "opencl"))))]
 fn init_mldsa44_gpu_devices(
     num_gpus: u32,
     init: impl Fn(u32) -> *mut c_void,
@@ -1682,12 +1682,12 @@ fn init_mldsa44_gpu_devices(
 fn grind_mldsa44(mut args: GrindMldsa44Args) {
     check_write_permissions();
     maybe_update_num_cpus(&mut args.num_cpus);
-    #[cfg(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal")))]
+    #[cfg(all(feature = "gpu", any(feature = "metal", not(feature = "opencl"))))]
     let num_gpus = resolve_num_gpus(args.num_gpus);
-    #[cfg(all(feature = "gpu", any(feature = "opencl", feature = "metal")))]
+    #[cfg(all(feature = "opencl", not(feature = "metal")))]
     let num_gpus = {
         let _ = args.num_gpus;
-        eprintln!("note: GPU acceleration for grind-mldsa44 is currently CUDA-only; running on CPU");
+        eprintln!("note: GPU acceleration for grind-mldsa44 is currently CUDA/Metal-only; running on CPU");
         0u32
     };
 
@@ -1739,7 +1739,7 @@ fn grind_mldsa44(mut args: GrindMldsa44Args) {
     let spec = Arc::new(spec);
     let _ = &spec;
 
-    #[cfg(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal")))]
+    #[cfg(all(feature = "gpu", any(feature = "metal", not(feature = "opencl"))))]
     let gpu_thread = if num_gpus > 0 {
         let blob = match_targets.gpu_blob();
         let canonical_flag = if args.canonical_bump { 1 } else { 0 };
@@ -1863,7 +1863,7 @@ fn grind_mldsa44(mut args: GrindMldsa44Args) {
         }
     }
 
-    #[cfg(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal")))]
+    #[cfg(all(feature = "gpu", any(feature = "metal", not(feature = "opencl"))))]
     if let Some(t) = gpu_thread {
         t.join().unwrap();
     }
@@ -1886,12 +1886,12 @@ fn grind_mldsa44(mut args: GrindMldsa44Args) {
 fn grind_mldsa44_doppler(mut args: Mldsa44DopplerArgs) {
     check_write_permissions();
     maybe_update_num_cpus(&mut args.num_cpus);
-    #[cfg(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal")))]
+    #[cfg(all(feature = "gpu", any(feature = "metal", not(feature = "opencl"))))]
     let num_gpus = resolve_num_gpus(args.num_gpus);
-    #[cfg(all(feature = "gpu", any(feature = "opencl", feature = "metal")))]
+    #[cfg(all(feature = "opencl", not(feature = "metal")))]
     let num_gpus = {
         let _ = args.num_gpus;
-        eprintln!("note: GPU acceleration for grind-mldsa44-doppler is currently CUDA-only; running on CPU");
+        eprintln!("note: GPU acceleration for grind-mldsa44-doppler is currently CUDA/Metal-only; running on CPU");
         0u32
     };
     assert!(
@@ -1948,7 +1948,7 @@ fn grind_mldsa44_doppler(mut args: Mldsa44DopplerArgs) {
     let shutdown = Arc::new(AtomicBool::new(false));
     let segments = args.segments as u32;
 
-    #[cfg(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal")))]
+    #[cfg(all(feature = "gpu", any(feature = "metal", not(feature = "opencl"))))]
     let gpu_thread = if num_gpus > 0 {
         let canonical_flag = if args.canonical_bump { 1 } else { 0 };
         let contexts = init_mldsa44_gpu_devices(num_gpus, |id| unsafe {
@@ -2068,7 +2068,7 @@ fn grind_mldsa44_doppler(mut args: Mldsa44DopplerArgs) {
         }
     }
 
-    #[cfg(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal")))]
+    #[cfg(all(feature = "gpu", any(feature = "metal", not(feature = "opencl"))))]
     if let Some(t) = gpu_thread {
         t.join().unwrap();
     }
@@ -2354,7 +2354,7 @@ extern "C" {
     pub fn gpu_doppler_destroy(ctx: *mut std::ffi::c_void);
 }
 
-#[cfg(all(feature = "gpu", not(feature = "opencl"), not(feature = "metal")))]
+#[cfg(all(feature = "gpu", any(feature = "metal", not(feature = "opencl"))))]
 extern "C" {
     pub fn gpu_mldsa44_init(
         id: i32,

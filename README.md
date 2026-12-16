@@ -36,7 +36,7 @@ On Apple Silicon, build the native Metal backend:
 cargo install vanity --features=metal
 ```
 
-Metal kernels compile at runtime with the system Metal framework (macOS only). This is the fast ed25519 path on Apple GPUs.
+Metal kernels compile at runtime with the system Metal framework (macOS only). This is the fast ed25519 and ML-DSA-44 path on Apple GPUs.
 
 On other machines without CUDA (AMD / Intel, or no NVIDIA driver), build the OpenCL backend instead:
 
@@ -272,8 +272,8 @@ Approximate single-device throughput (**non-canonical** is the default mode swee
 | CPU (AVX2 + SHA-NI) | AMD EPYC 7532 (30 threads) | ~170 M / ~85 M | ~1.04 M |
 | CPU (AVX-512) | TODO | TODO | TODO |
 | CPU (SSE) | TODO | TODO | TODO |
-| CPU (NEON) | TODO | TODO | TODO |
-| Metal | TODO | TODO | TODO |
+| CPU (NEON + SHA-3/SHA-2) | Apple M4 Max (16 threads) | ~166 M / ~83 M | ~1.12 M |
+| Metal | Apple M4 Max (40 GPU cores) | ~454 M / ~227 M | ~2.87 M |
 | OpenCL | TODO | TODO | TODO |
 
 On an RTX 4090, `grind-mldsa44` in default non-canonical mode (~2.23 B valid off-curve addresses/s/GPU) is ~2.5× faster time-to-find than Ed25519 `grind-keypair` (~887 M keys/s/GPU) because each ML-DSA-44 keygen amortizes across all 256 PDA bumps. On 2× RTX 4090 + 30× EPYC 7532 CPUs, sustained throughput reaches ~9.1 B raw addr/s (non-canonical) and ~52.5 M keygens/s (`--canonical-bump`).
