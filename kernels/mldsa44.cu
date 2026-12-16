@@ -1,20 +1,22 @@
-/* mldsa44.cu — RTX 4090 (sm_89) 4-stage L2-resident FIPS 204 ML-DSA-44 +
+/* mldsa44.cu — RTX 4090 (sm_89) 5-stage L2-resident FIPS 204 ML-DSA-44 +
    Solana SIMD-0759 typed-signer vanity & Doppler grinder.
 
-   Pipeline (B = 8192 keys/batch, L2-resident on RTX 4090's 72 MB L2):
-     K1 (k_mldsa44_k1_expand_s_ntt):
+   Pipeline (B = 12288 keys/batch, L2-resident on RTX 4090's 72 MB L2):
+     K0 (k_mldsa44_k0_seed_expand):
        SHA-256(host_seed || key_idx) -> xi -> H(xi || 0x04 || 0x04) -> (rho, rho')
-       -> ExpandS(rho') -> warp-shuffle NTT(s1[0..3]) + 4-bit pack s2[0..3]
+     K1 (k_mldsa44_k1_expand_s_ntt):
+       Branchless uint64 LUT ExpandS(rho') -> contiguous-8 3-mul warp NTT(s1[0..3])
+       + 4-bit pack s2[0..3]
      K2 (k_mldsa44_k2_expand_a_mac):
-       16 threads/key pure-register sm_89 Keccak-f[1600] (LOP3 + funnelshift)
-       SHAKE128(rho || j || i) -> streaming mont_mul MAC into t_hat[0..3]
+       Zero-__syncthreads() 16 threads/key pure-register sm_89 Keccak-f[1600],
+       bank-conflict-free XOR-swizzled streaming mont_mul MAC -> fused contiguous-8
+       3-mul warp INTT + single-load s2 + Power2Round_hi + 1-shuffle 10-bit pack t1
      K3 (k_mldsa44_k3_intt_pkhash):
-       Warp-shuffle INTT(t_hat[0..3]) + s2 -> canonical [0, Q-1] -> Power2Round_hi
-       -> 10-bit pack t1 -> streaming 21-block SHA-256 -> pk_hash[8]
-     K4 (k_mldsa44_k4_bump_sweep):
-       ADD_FMA dual-pipe SHA-256 with hoisted Block-0 rounds 0..10 and precomputed
-       Block-1 W1_K[64], fast-filter / Doppler check, cold-path exact base58 +
-       Ed25519 is_off_curve verification.
+       32-thread/block uint4-vectorized streaming 21-block ADD_FMA SHA-256 -> pk_hash[8]
+     K4 (k_mldsa44_k4_any / k_mldsa44_k4_canonical):
+       43-reg block-uniform ADD_FMA dual-pipe SHA-256 with hoisted Block-0 rounds 0..10
+       and precomputed Block-1 W1_K[64], fast-filter / Doppler check, cold-path exact
+       base58 + Ed25519 is_off_curve verification.
 
    All internal device symbols, __constant__ tables, and __global__ kernels are
    `static` to prevent any nvlink symbol collisions with base58.cu, vanity.cu,
@@ -47,10 +49,14 @@
 #define MLDSA_Q              8380417
 #define MLDSA_QINV           58728449
 #define MLDSA_F_INTT_FROM_PW 41978
+#define MLDSA_F_INTT_QINV    (-8395782)
 
 /* ─── Device constant tables (all static -> zero nvlink collisions) ───────── */
 
-static __constant__ int32_t d_mldsa_zetas[256] = {
+/* Stored in global read-only memory (__ldg L1 texture cache) rather than
+   __constant__ to avoid 16-way constant-cache serialization on non-uniform
+   lane-indexed butterfly lookups in NTT/INTT. */
+static __device__ const int32_t d_mldsa_zetas[256] = {
             0,     25847,  -2608894,   -518909,    237124,   -777960,   -876248,    466468,
       1826347,   2353451,   -359251,  -2091905,   3119733,  -2884855,   3111497,   2680103,
       2725464,   1024112,  -1079900,   3585928,   -549488,  -1119584,   2619752,  -2108549,
@@ -83,6 +89,42 @@ static __constant__ int32_t d_mldsa_zetas[256] = {
       -426683,   1723600,  -1803090,   1910376,  -1667432,  -1104333,   -260646,  -3833893,
      -2939036,  -2235985,   -420899,  -2286327,    183443,   -976891,   1612842,  -3545687,
       -554416,   3919660,    -48306,  -1362209,   3937738,   1400424,   -846154,   1976782
+};
+
+/* Precomputed (int32_t)((int64_t)d_mldsa_zetas[k] * MLDSA_QINV) for 3-mul Montgomery. */
+static __device__ const int32_t d_mldsa_zetas_qinv[256] = {
+              0,  1830765815, -1929875198, -1927777021,  1640767044,  1477910808,  1612161320,  1640734244,
+      308362795, -1815525077, -1374673747, -1091570561, -1929495947,   515185417,  -285697463,   625853735,
+     1727305304,  2082316400, -1364982364,   858240904,  1806278032,   222489248,  -346752664,   684667771,
+     1654287830,  -878576921, -1257667337,  -748618600,   329347125,  1837364258, -1443016191, -1170414139,
+    -1846138265, -1631226336, -1404529459,  1838055109,  1594295555, -1076973524, -1898723372,  -594436433,
+     -202001019,  -475984260,  -561427818,  1797021249, -1061813248,  2059733581, -1661512036, -1104976547,
+    -1750224323,  -901666090,   418987550,  1831915353, -1925356481,   992097815,   879957084,  2024403852,
+     1484874664, -1636082790,  -285388938, -1983539117, -1495136972,  -950076368, -1714807468,  -952438995,
+    -1574918427,  -654783359,  1350681039, -1974159335, -2143979939,  1651689966,  1599739335,   140455867,
+    -1285853323, -1039411342,  -993005454,  1955560694, -1440787840,  1529189038,   568627424, -2131021878,
+     -783134478,  -247357819,  -588790216,  1518161567,   289871779,   -86965173, -1262003603,  1708872713,
+     2135294594,  1787797779, -1018755525,  1638590967,  -889861155,  -120646188,  1665705315, -1669960606,
+     1321868265,  -916321552,  1225434135,  1155548552, -1784632064,  2143745726,   666258756,  1210558298,
+      675310538, -1261461890, -1555941048,  -318346816, -1999506068,   628664287, -1499481951, -1729304568,
+     -695180180,  1422575624, -1375177022,  1424130038,  1777179795, -1185330464,   334803717,   235321234,
+     -178766299,   168022240,  -518252220,  1206536194,  1957047970,   985155484,  1146323031,  -894060583,
+        -898413,   991903578,  1363007700,   746144248, -1363460238,   912367099,    30313375, -1420958686,
+     -605900043,   -44694137,  -326425360,  2032221021,  2027833504,  1176904444,  1683520342,  1904936414,
+       14253662,  -421552614,  -517299994,  1257750362,  1014493059,  -818371958,  2027935492,  1926727420,
+      863641633,  1747917558, -1372618620,  1931587462,  1819892093,  -325927722,   128353682,  1258381762,
+     2124962073,   908452108, -1123881663,   885133339, -1223601433,  1851023419,   137583815,  1629985060,
+    -1920467227, -1176751719,  -635454918,  1967222129, -1637785316, -1354528380,  -642772911,     6363718,
+    -1536588520,   -72690498,    45766801, -1287922800,   694382729,  -314284737,   671509323,  1136965286,
+      235104446,   985022747, -2070602178,  1779436847, -1045062172,   963438279,   419615363,  1116720494,
+      831969619, -1078959975,  1216882040,  1042326957,  -300448763,   604552167,  -270590488,  1405999311,
+      756955444, -1021949428, -1276805128,   713994583,  -260312805,   608791570,   371462360,   940195359,
+     1554794072,   173440395, -1357098057, -1542497137,  1339088280, -2126092136,  -384158533,  2061661095,
+    -2040058690, -1316619236,   827959816,  -883155599,  -853476187, -1039370342,  -596344473,  1726753853,
+    -2047270596,     6087993,   702390549, -1547952704, -1723816713,  -110126092,  -279505433,   394851342,
+    -1591599803,   565464272,  -260424530,   283780712,  -440824168, -1758099917,   -71875110,   776003547,
+     1119856484, -1600929361, -1208667171,  1123958025,  1544891539,   879867909, -1499603926,   201262505,
+      155290192, -1809756372,  2036925262,  1934038751,  -973777462,   400711272,  -540420426,   374860238
 };
 
 static __constant__ uint64_t d_mldsa_keccak_rc[24] = {
@@ -313,226 +355,260 @@ static __device__ __forceinline__ int32_t mldsa_mont_mul(int32_t a, int32_t b)
     return hi - th;
 }
 
+/* 3-mul Montgomery multiply for precomputed constant (z, z_qinv = z * QINV). */
+static __device__ __forceinline__ int32_t mldsa_mont_mul_p(int32_t a, int32_t z, int32_t z_qinv)
+{
+    int32_t hi = __mulhi(a, z);
+    int32_t t  = a * z_qinv;
+    int32_t th = __mulhi(t, MLDSA_Q);
+    return hi - th;
+}
+
 static __device__ __forceinline__ int32_t mldsa_reduce32(int32_t a)
 {
     int32_t t = (a + (1 << 22)) >> 23;
     return a - t * MLDSA_Q;
 }
 
-/* Warp-shuffle forward NTT: 32 lanes, each holding a[r] at index (r*32 + lane).
-   Layers len = 128, 64, 32 execute purely in registers; layers 16..1 use
-   __shfl_xor_sync. Zero SMEM, zero bank conflicts, zero __syncthreads(). */
+/* Contiguous-8 warp-shuffle forward NTT: lane holds idx = lane*8 + r (r=0..7).
+   - Layers len = 128..8 use __shfl_xor_sync(16,8,4,2,1) with low-divergence zetas.
+   - Layers len = 4, 2, 1 execute 100% locally in registers (4 muls/layer instead of 8!).
+   - All butterflies use 3-mul mldsa_mont_mul_p and __ldg L1 texture cache reads. */
 static __device__ __forceinline__ void mldsa_warp_ntt(int32_t a[8], uint32_t lane)
 {
-    /* len = 128: k = 1 */
+    /* len = 128: xor 16, k = 1 */
     {
-        int32_t z = d_mldsa_zetas[1];
+        uint32_t is_hi = (lane & 16U);
+        int32_t z  = __ldg(&d_mldsa_zetas[1]);
+        int32_t zq = __ldg(&d_mldsa_zetas_qinv[1]);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            int32_t val = a[r];
+            int32_t p   = __shfl_xor_sync(0xFFFFFFFFU, val, 16);
+            int32_t lo  = is_hi ? p : val;
+            int32_t hi  = is_hi ? val : p;
+            int32_t t   = mldsa_mont_mul_p(hi, z, zq);
+            a[r] = is_hi ? (lo - t) : (lo + t);
+        }
+    }
+    /* len = 64: xor 8, k = 2 + (lane >> 4) */
+    {
+        uint32_t is_hi = (lane & 8U);
+        uint32_t k     = 2U + (lane >> 4);
+        int32_t z  = __ldg(&d_mldsa_zetas[k]);
+        int32_t zq = __ldg(&d_mldsa_zetas_qinv[k]);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            int32_t val = a[r];
+            int32_t p   = __shfl_xor_sync(0xFFFFFFFFU, val, 8);
+            int32_t lo  = is_hi ? p : val;
+            int32_t hi  = is_hi ? val : p;
+            int32_t t   = mldsa_mont_mul_p(hi, z, zq);
+            a[r] = is_hi ? (lo - t) : (lo + t);
+        }
+    }
+    /* len = 32: xor 4, k = 4 + (lane >> 3) */
+    {
+        uint32_t is_hi = (lane & 4U);
+        uint32_t k     = 4U + (lane >> 3);
+        int32_t z  = __ldg(&d_mldsa_zetas[k]);
+        int32_t zq = __ldg(&d_mldsa_zetas_qinv[k]);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            int32_t val = a[r];
+            int32_t p   = __shfl_xor_sync(0xFFFFFFFFU, val, 4);
+            int32_t lo  = is_hi ? p : val;
+            int32_t hi  = is_hi ? val : p;
+            int32_t t   = mldsa_mont_mul_p(hi, z, zq);
+            a[r] = is_hi ? (lo - t) : (lo + t);
+        }
+    }
+    /* len = 16: xor 2, k = 8 + (lane >> 2) */
+    {
+        uint32_t is_hi = (lane & 2U);
+        uint32_t k     = 8U + (lane >> 2);
+        int32_t z  = __ldg(&d_mldsa_zetas[k]);
+        int32_t zq = __ldg(&d_mldsa_zetas_qinv[k]);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            int32_t val = a[r];
+            int32_t p   = __shfl_xor_sync(0xFFFFFFFFU, val, 2);
+            int32_t lo  = is_hi ? p : val;
+            int32_t hi  = is_hi ? val : p;
+            int32_t t   = mldsa_mont_mul_p(hi, z, zq);
+            a[r] = is_hi ? (lo - t) : (lo + t);
+        }
+    }
+    /* len = 8: xor 1, k = 16 + (lane >> 1) */
+    {
+        uint32_t is_hi = (lane & 1U);
+        uint32_t k     = 16U + (lane >> 1);
+        int32_t z  = __ldg(&d_mldsa_zetas[k]);
+        int32_t zq = __ldg(&d_mldsa_zetas_qinv[k]);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            int32_t val = a[r];
+            int32_t p   = __shfl_xor_sync(0xFFFFFFFFU, val, 1);
+            int32_t lo  = is_hi ? p : val;
+            int32_t hi  = is_hi ? val : p;
+            int32_t t   = mldsa_mont_mul_p(hi, z, zq);
+            a[r] = is_hi ? (lo - t) : (lo + t);
+        }
+    }
+    /* len = 4 (local): k = 32 + lane */
+    {
+        uint32_t k = 32U + lane;
+        int32_t z  = __ldg(&d_mldsa_zetas[k]);
+        int32_t zq = __ldg(&d_mldsa_zetas_qinv[k]);
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
-            int32_t t = mldsa_mont_mul(z, a[r + 4]);
+            int32_t t = mldsa_mont_mul_p(a[r + 4], z, zq);
             a[r + 4] = a[r] - t;
             a[r]     = a[r] + t;
         }
     }
-    /* len = 64: k = 2, 3 */
-    {
-        int32_t z0 = d_mldsa_zetas[2];
-        int32_t z1 = d_mldsa_zetas[3];
-        int32_t t;
-        t = mldsa_mont_mul(z0, a[2]); a[2] = a[0] - t; a[0] += t;
-        t = mldsa_mont_mul(z0, a[3]); a[3] = a[1] - t; a[1] += t;
-        t = mldsa_mont_mul(z1, a[6]); a[6] = a[4] - t; a[4] += t;
-        t = mldsa_mont_mul(z1, a[7]); a[7] = a[5] - t; a[5] += t;
+    /* len = 2 (local): k = 64 + 2*lane + g */
+    #pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        uint32_t k = 64U + (lane << 1) + (uint32_t)g;
+        int32_t z  = __ldg(&d_mldsa_zetas[k]);
+        int32_t zq = __ldg(&d_mldsa_zetas_qinv[k]);
+        int32_t t0 = mldsa_mont_mul_p(a[4 * g + 2], z, zq);
+        a[4 * g + 2] = a[4 * g + 0] - t0;
+        a[4 * g + 0] = a[4 * g + 0] + t0;
+        int32_t t1 = mldsa_mont_mul_p(a[4 * g + 3], z, zq);
+        a[4 * g + 3] = a[4 * g + 1] - t1;
+        a[4 * g + 1] = a[4 * g + 1] + t1;
     }
-    /* len = 32: k = 4..7 */
+    /* len = 1 (local): k = 128 + 4*lane + g */
     #pragma unroll
     for (int g = 0; g < 4; ++g) {
-        int32_t z = d_mldsa_zetas[4 + g];
-        int32_t t = mldsa_mont_mul(z, a[2 * g + 1]);
+        uint32_t k = 128U + (lane << 2) + (uint32_t)g;
+        int32_t z  = __ldg(&d_mldsa_zetas[k]);
+        int32_t zq = __ldg(&d_mldsa_zetas_qinv[k]);
+        int32_t t = mldsa_mont_mul_p(a[2 * g + 1], z, zq);
         a[2 * g + 1] = a[2 * g] - t;
         a[2 * g]     = a[2 * g] + t;
     }
-    /* len = 16: k = 8 + r */
-    {
-        uint32_t is_hi = (lane & 16U);
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            int32_t z = d_mldsa_zetas[8 + r];
-            int32_t val = a[r];
-            int32_t p   = __shfl_xor_sync(0xFFFFFFFFU, val, 16);
-            int32_t lo  = is_hi ? p : val;
-            int32_t hi  = is_hi ? val : p;
-            int32_t t   = mldsa_mont_mul(z, hi);
-            a[r] = is_hi ? (lo - t) : (lo + t);
-        }
-    }
-    /* len = 8: k = 16 + 2*r + (lane >> 4) */
-    {
-        uint32_t is_hi = (lane & 8U);
-        uint32_t sub   = (lane >> 4);
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            int32_t z = d_mldsa_zetas[16 + 2 * r + sub];
-            int32_t val = a[r];
-            int32_t p   = __shfl_xor_sync(0xFFFFFFFFU, val, 8);
-            int32_t lo  = is_hi ? p : val;
-            int32_t hi  = is_hi ? val : p;
-            int32_t t   = mldsa_mont_mul(z, hi);
-            a[r] = is_hi ? (lo - t) : (lo + t);
-        }
-    }
-    /* len = 4: k = 32 + 4*r + (lane >> 3) */
-    {
-        uint32_t is_hi = (lane & 4U);
-        uint32_t sub   = (lane >> 3);
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            int32_t z = d_mldsa_zetas[32 + 4 * r + sub];
-            int32_t val = a[r];
-            int32_t p   = __shfl_xor_sync(0xFFFFFFFFU, val, 4);
-            int32_t lo  = is_hi ? p : val;
-            int32_t hi  = is_hi ? val : p;
-            int32_t t   = mldsa_mont_mul(z, hi);
-            a[r] = is_hi ? (lo - t) : (lo + t);
-        }
-    }
-    /* len = 2: k = 64 + 8*r + (lane >> 2) */
-    {
-        uint32_t is_hi = (lane & 2U);
-        uint32_t sub   = (lane >> 2);
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            int32_t z = d_mldsa_zetas[64 + 8 * r + sub];
-            int32_t val = a[r];
-            int32_t p   = __shfl_xor_sync(0xFFFFFFFFU, val, 2);
-            int32_t lo  = is_hi ? p : val;
-            int32_t hi  = is_hi ? val : p;
-            int32_t t   = mldsa_mont_mul(z, hi);
-            a[r] = is_hi ? (lo - t) : (lo + t);
-        }
-    }
-    /* len = 1: k = 128 + 16*r + (lane >> 1) */
-    {
-        uint32_t is_hi = (lane & 1U);
-        uint32_t sub   = (lane >> 1);
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            int32_t z = d_mldsa_zetas[128 + 16 * r + sub];
-            int32_t val = a[r];
-            int32_t p   = __shfl_xor_sync(0xFFFFFFFFU, val, 1);
-            int32_t lo  = is_hi ? p : val;
-            int32_t hi  = is_hi ? val : p;
-            int32_t t   = mldsa_mont_mul(z, hi);
-            a[r] = is_hi ? (lo - t) : (lo + t);
-        }
-    }
 }
 
-/* Warp-shuffle inverse NTT (Gentleman-Sande) + F_INTT_FROM_PW scaling.
-   Input coeffs must satisfy |a[r]| < Q (caller applies mldsa_reduce32). */
+/* Contiguous-8 warp-shuffle inverse NTT (Gentleman-Sande) + F_INTT_FROM_PW scaling.
+   Input coeffs must satisfy |a[r]| < Q. Outputs 8 consecutive coeffs lane*8 + 0..7. */
 static __device__ __forceinline__ void mldsa_warp_intt_from_pw(int32_t a[8], uint32_t lane)
 {
-    /* len = 1: k = 255 - (16*r + (lane >> 1)) */
-    {
-        uint32_t is_hi = (lane & 1U);
-        uint32_t sub   = (lane >> 1);
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            int32_t z   = -d_mldsa_zetas[255 - (16 * r + sub)];
-            int32_t val = a[r];
-            int32_t p   = __shfl_xor_sync(0xFFFFFFFFU, val, 1);
-            int32_t lo  = is_hi ? p : val;
-            int32_t hi  = is_hi ? val : p;
-            a[r] = is_hi ? mldsa_mont_mul(z, lo - hi) : (lo + hi);
-        }
-    }
-    /* len = 2: k = 127 - (8*r + (lane >> 2)) */
-    {
-        uint32_t is_hi = (lane & 2U);
-        uint32_t sub   = (lane >> 2);
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            int32_t z   = -d_mldsa_zetas[127 - (8 * r + sub)];
-            int32_t val = a[r];
-            int32_t p   = __shfl_xor_sync(0xFFFFFFFFU, val, 2);
-            int32_t lo  = is_hi ? p : val;
-            int32_t hi  = is_hi ? val : p;
-            a[r] = is_hi ? mldsa_mont_mul(z, lo - hi) : (lo + hi);
-        }
-    }
-    /* len = 4: k = 63 - (4*r + (lane >> 3)) */
-    {
-        uint32_t is_hi = (lane & 4U);
-        uint32_t sub   = (lane >> 3);
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            int32_t z   = -d_mldsa_zetas[63 - (4 * r + sub)];
-            int32_t val = a[r];
-            int32_t p   = __shfl_xor_sync(0xFFFFFFFFU, val, 4);
-            int32_t lo  = is_hi ? p : val;
-            int32_t hi  = is_hi ? val : p;
-            a[r] = is_hi ? mldsa_mont_mul(z, lo - hi) : (lo + hi);
-        }
-    }
-    /* len = 8: k = 31 - (2*r + (lane >> 4)) */
-    {
-        uint32_t is_hi = (lane & 8U);
-        uint32_t sub   = (lane >> 4);
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            int32_t z   = -d_mldsa_zetas[31 - (2 * r + sub)];
-            int32_t val = a[r];
-            int32_t p   = __shfl_xor_sync(0xFFFFFFFFU, val, 8);
-            int32_t lo  = is_hi ? p : val;
-            int32_t hi  = is_hi ? val : p;
-            a[r] = is_hi ? mldsa_mont_mul(z, lo - hi) : (lo + hi);
-        }
-    }
-    /* len = 16: k = 15 - r */
-    {
-        uint32_t is_hi = (lane & 16U);
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            int32_t z   = -d_mldsa_zetas[15 - r];
-            int32_t val = a[r];
-            int32_t p   = __shfl_xor_sync(0xFFFFFFFFU, val, 16);
-            int32_t lo  = is_hi ? p : val;
-            int32_t hi  = is_hi ? val : p;
-            a[r] = is_hi ? mldsa_mont_mul(z, lo - hi) : (lo + hi);
-        }
-    }
-    /* len = 32: k = 7 - g */
+    /* len = 1 (local): k = 255 - (4*lane + g) */
     #pragma unroll
     for (int g = 0; g < 4; ++g) {
-        int32_t z = -d_mldsa_zetas[7 - g];
+        uint32_t k = 255U - ((lane << 2) + (uint32_t)g);
+        int32_t z  = -__ldg(&d_mldsa_zetas[k]);
+        int32_t zq = -__ldg(&d_mldsa_zetas_qinv[k]);
         int32_t t = a[2 * g];
         a[2 * g]     = t + a[2 * g + 1];
-        a[2 * g + 1] = mldsa_mont_mul(z, t - a[2 * g + 1]);
+        a[2 * g + 1] = mldsa_mont_mul_p(t - a[2 * g + 1], z, zq);
     }
-    /* len = 64: k = 3, 2 */
-    {
-        int32_t z0 = -d_mldsa_zetas[3];
-        int32_t z1 = -d_mldsa_zetas[2];
-        int32_t t;
-        t = a[0]; a[0] = t + a[2]; a[2] = mldsa_mont_mul(z0, t - a[2]);
-        t = a[1]; a[1] = t + a[3]; a[3] = mldsa_mont_mul(z0, t - a[3]);
-        t = a[4]; a[4] = t + a[6]; a[6] = mldsa_mont_mul(z1, t - a[6]);
-        t = a[5]; a[5] = t + a[7]; a[7] = mldsa_mont_mul(z1, t - a[7]);
+    /* len = 2 (local): k = 127 - (2*lane + g) */
+    #pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        uint32_t k = 127U - ((lane << 1) + (uint32_t)g);
+        int32_t z  = -__ldg(&d_mldsa_zetas[k]);
+        int32_t zq = -__ldg(&d_mldsa_zetas_qinv[k]);
+        int32_t t0 = a[4 * g + 0];
+        a[4 * g + 0] = t0 + a[4 * g + 2];
+        a[4 * g + 2] = mldsa_mont_mul_p(t0 - a[4 * g + 2], z, zq);
+        int32_t t1 = a[4 * g + 1];
+        a[4 * g + 1] = t1 + a[4 * g + 3];
+        a[4 * g + 3] = mldsa_mont_mul_p(t1 - a[4 * g + 3], z, zq);
     }
-    /* len = 128: k = 1 */
+    /* len = 4 (local): k = 63 - lane */
     {
-        int32_t z = -d_mldsa_zetas[1];
+        uint32_t k = 63U - lane;
+        int32_t z  = -__ldg(&d_mldsa_zetas[k]);
+        int32_t zq = -__ldg(&d_mldsa_zetas_qinv[k]);
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
             int32_t t = a[r];
             a[r]     = t + a[r + 4];
-            a[r + 4] = mldsa_mont_mul(z, t - a[r + 4]);
+            a[r + 4] = mldsa_mont_mul_p(t - a[r + 4], z, zq);
         }
     }
-    /* Final scaling by F_INTT_FROM_PW = 41978 */
+    /* len = 8: xor 1, k = 31 - (lane >> 1) */
+    {
+        uint32_t is_hi = (lane & 1U);
+        uint32_t k     = 31U - (lane >> 1);
+        int32_t z  = -__ldg(&d_mldsa_zetas[k]);
+        int32_t zq = -__ldg(&d_mldsa_zetas_qinv[k]);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            int32_t val = a[r];
+            int32_t p   = __shfl_xor_sync(0xFFFFFFFFU, val, 1);
+            int32_t lo  = is_hi ? p : val;
+            int32_t hi  = is_hi ? val : p;
+            a[r] = is_hi ? mldsa_mont_mul_p(lo - hi, z, zq) : (lo + hi);
+        }
+    }
+    /* len = 16: xor 2, k = 15 - (lane >> 2) */
+    {
+        uint32_t is_hi = (lane & 2U);
+        uint32_t k     = 15U - (lane >> 2);
+        int32_t z  = -__ldg(&d_mldsa_zetas[k]);
+        int32_t zq = -__ldg(&d_mldsa_zetas_qinv[k]);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            int32_t val = a[r];
+            int32_t p   = __shfl_xor_sync(0xFFFFFFFFU, val, 2);
+            int32_t lo  = is_hi ? p : val;
+            int32_t hi  = is_hi ? val : p;
+            a[r] = is_hi ? mldsa_mont_mul_p(lo - hi, z, zq) : (lo + hi);
+        }
+    }
+    /* len = 32: xor 4, k = 7 - (lane >> 3) */
+    {
+        uint32_t is_hi = (lane & 4U);
+        uint32_t k     = 7U - (lane >> 3);
+        int32_t z  = -__ldg(&d_mldsa_zetas[k]);
+        int32_t zq = -__ldg(&d_mldsa_zetas_qinv[k]);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            int32_t val = a[r];
+            int32_t p   = __shfl_xor_sync(0xFFFFFFFFU, val, 4);
+            int32_t lo  = is_hi ? p : val;
+            int32_t hi  = is_hi ? val : p;
+            a[r] = is_hi ? mldsa_mont_mul_p(lo - hi, z, zq) : (lo + hi);
+        }
+    }
+    /* len = 64: xor 8, k = 3 - (lane >> 4) */
+    {
+        uint32_t is_hi = (lane & 8U);
+        uint32_t k     = 3U - (lane >> 4);
+        int32_t z  = -__ldg(&d_mldsa_zetas[k]);
+        int32_t zq = -__ldg(&d_mldsa_zetas_qinv[k]);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            int32_t val = a[r];
+            int32_t p   = __shfl_xor_sync(0xFFFFFFFFU, val, 8);
+            int32_t lo  = is_hi ? p : val;
+            int32_t hi  = is_hi ? val : p;
+            a[r] = is_hi ? mldsa_mont_mul_p(lo - hi, z, zq) : (lo + hi);
+        }
+    }
+    /* len = 128: xor 16, k = 1 */
+    {
+        uint32_t is_hi = (lane & 16U);
+        int32_t z  = -__ldg(&d_mldsa_zetas[1]);
+        int32_t zq = -__ldg(&d_mldsa_zetas_qinv[1]);
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            int32_t val = a[r];
+            int32_t p   = __shfl_xor_sync(0xFFFFFFFFU, val, 16);
+            int32_t lo  = is_hi ? p : val;
+            int32_t hi  = is_hi ? val : p;
+            a[r] = is_hi ? mldsa_mont_mul_p(lo - hi, z, zq) : (lo + hi);
+        }
+    }
+    /* Final scaling by F_INTT_FROM_PW = 41978 (3-mul Montgomery!) */
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
-        a[r] = mldsa_mont_mul(MLDSA_F_INTT_FROM_PW, a[r]);
+        a[r] = mldsa_mont_mul_p(a[r], MLDSA_F_INTT_FROM_PW, MLDSA_F_INTT_QINV);
     }
 }
 
@@ -793,77 +869,126 @@ static __device__ __noinline__ bool mldsa44_is_off_curve(const uint32_t addr_be[
     return !is_one;
 }
 
-/* ─── Stage K1: H(xi || 0x04 || 0x04) + ExpandS + warp-shuffle NTT(s1) ────── */
+/* ─── Stage K0: 100%-occupancy Seed -> (rho, rho') Expansion ──────────────── */
 
-static __device__ __forceinline__ int8_t mldsa_coeff_from_nibble(uint32_t t)
-{
-    /* Assumes t < 15: returns 2 - (t % 5) in [-2, 2]. */
-    return (int8_t)((t >= 10U) ? (12 - (int32_t)t)
-                  : ((t >= 5U) ? (7 - (int32_t)t)
-                               : (2 - (int32_t)t)));
-}
-
-/* 256 threads/block = 32 keys/block (8 warps):
-   - Phase A: Warp 0 (32 threads) computes xi + H(xi || 0x04 || 0x04) for all 32 keys,
-     stores rho to L2 and rho' into SMEM (2 KB).
-   - Phase B: All 256 threads run ExpandS (32 keys * 8 polys = 256 polys in 1 pass!).
-     s2 polys (nonce 4..7) pack 4-bit directly to L2; s1 polys (nonce 0..3) write to
-     int8_t SMEM (32 KB).
-   - Phase C: All 8 warps run 128 warp-shuffle NTTs (16 polys/warp) -> coalesced L2 s1_hat. */
-static __global__ void __launch_bounds__(256, 3)
-k_mldsa44_k1_expand_s_ntt(
-    const uint8_t * __restrict__ d_host_seed,
+/* 1 thread per key, 128 threads/block, ZERO SMEM, ZERO idle warps!
+   Eliminates the 7/8 idle-warp bottleneck of running Phase A inside K1. */
+static __global__ void __launch_bounds__(128, 4)
+k_mldsa44_k0_seed_expand(
+    const uint8_t  * __restrict__ d_host_seed,
     const uint64_t * __restrict__ d_key_base,
     uint64_t batch_offset,
-    const int * __restrict__ d_done,
-    uint64_t * __restrict__ d_rho,        /* [B * 4] */
-    int32_t  * __restrict__ d_s1_hat,     /* [B * 4 * 256] */
-    uint32_t * __restrict__ d_s2_packed)  /* [B * 4 * 32] */
+    const int      * __restrict__ d_done,
+    uint64_t       * __restrict__ d_rho,    /* [B * 4] */
+    uint64_t       * __restrict__ d_rhop)   /* [B * 8] */
 {
     if (__ldg(d_done) != 0) return;
 
-    __shared__ uint64_t sh_rhop[32][8];     /* 2,048 B */
-    /* 4-bit packed s1: 32 uint32 words/poly padded to 33 words (gcd(33, 32) = 1 ->
-       ZERO SMEM bank conflicts, 16,896 B total -> fits 3+ blocks/SM = 768 threads/SM!) */
-    __shared__ uint32_t sh_s1[4][32][33];   /* 16,896 B */
+    const uint32_t key = blockIdx.x * 128U + threadIdx.x;
+    const uint64_t global_key = *d_key_base + batch_offset + (uint64_t)key;
+
+    uint64_t xi_le[4];
+    mldsa_sha256_40_le(d_host_seed, global_key, xi_le);
+
+    uint64_t st[25];
+    st[0] = xi_le[0]; st[1] = xi_le[1]; st[2] = xi_le[2]; st[3] = xi_le[3];
+    st[4] = 0x00000000001F0404ULL;
+    #pragma unroll
+    for (int i = 5; i < 16; ++i) st[i] = 0ULL;
+    st[16] = 0x8000000000000000ULL;
+    #pragma unroll
+    for (int i = 17; i < 25; ++i) st[i] = 0ULL;
+
+    mldsa_keccak_f1600(st);
+
+    uint64_t *rho_dst  = d_rho  + (size_t)key * 4;
+    uint64_t *rhop_dst = d_rhop + (size_t)key * 8;
+    rho_dst[0] = st[0]; rho_dst[1] = st[1]; rho_dst[2] = st[2]; rho_dst[3] = st[3];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) rhop_dst[i] = st[4 + i];
+}
+
+/* ─── Stage K1: Branchless LUT ExpandS(rho') + Contiguous-8 Warp NTT(s1) ─── */
+
+/* Branchless 64-bit word nibble filter into a 64-bit bit-buffer:
+   lut maps t in 0..14 -> (2 - t%5) + 2 = 4 - (t%5) in 4-bit slots, and t=15 -> 0
+   so shifting and ORing with bits += (t < 15 ? 4 : 0) is 100% branchless.
+   Flushes a 32-bit word once every 8 accepted nibbles (zero inner-loop branches). */
+static __device__ __forceinline__ void mldsa_expand_s_u64_fast(
+    uint64_t lw, uint64_t &buf, uint32_t &bits, uint32_t *dst, uint32_t &wout)
+{
+    const uint64_t lut = 0x0012340123401234ULL;
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        #pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            uint32_t t = (uint32_t)(lw & 0xFULL);
+            lw >>= 4;
+            uint32_t enc = (uint32_t)((lut >> (t << 2)) & 0xFU);
+            buf |= ((uint64_t)enc << bits);
+            bits += (t < 15U) ? 4U : 0U;
+        }
+        if (bits >= 32U) {
+            dst[wout++] = (uint32_t)buf;
+            buf >>= 32;
+            bits -= 32U;
+        }
+    }
+}
+
+static __device__ __forceinline__ void mldsa_expand_s_u64_safe(
+    uint64_t lw, uint64_t &buf, uint32_t &bits, uint32_t *dst, uint32_t &wout)
+{
+    const uint64_t lut = 0x0012340123401234ULL;
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        if (wout >= 32U) return;
+        #pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            uint32_t t = (uint32_t)(lw & 0xFULL);
+            lw >>= 4;
+            uint32_t enc = (uint32_t)((lut >> (t << 2)) & 0xFU);
+            buf |= ((uint64_t)enc << bits);
+            bits += (t < 15U) ? 4U : 0U;
+        }
+        if (bits >= 32U && wout < 32U) {
+            dst[wout++] = (uint32_t)buf;
+            buf >>= 32;
+            bits -= 32U;
+        }
+    }
+}
+
+/* 256 threads/block = 32 keys/block (8 warps):
+   - Phase A: All 256 threads run branchless register-resident ExpandS (nonce = warp_id)
+     with compile-time st[0..16] indexing so st[25] never spills to local memory.
+     s1 packs into bank-conflict-free sh_s1[4][32][33]; s2 writes coalesced to L2.
+   - Phase B: All 8 warps run contiguous-8 3-mul warp-shuffle NTT -> writes 128-bit
+     coalesced int4 layout d_s1_hat[key][4_j][256_idx]. */
+static __global__ void __launch_bounds__(256, 3)
+k_mldsa44_k1_expand_s_ntt(
+    const int      * __restrict__ d_done,
+    const uint64_t * __restrict__ d_rhop,       /* [B * 8] */
+    int32_t        * __restrict__ d_s1_hat,     /* [B * 4 * 256] */
+    uint32_t       * __restrict__ d_s2_packed)  /* [B * 4 * 32] */
+{
+    if (__ldg(d_done) != 0) return;
+
+    /* 4-bit packed s1: 32 uint32 words/poly padded to 33 (zero bank conflicts, 16.9 KB). */
+    __shared__ uint32_t sh_s1[4][32][33];
 
     const uint32_t tid = threadIdx.x;
     const uint32_t block_key_base = blockIdx.x * 32U;
-    const uint64_t global_base = *d_key_base + batch_offset + (uint64_t)block_key_base;
 
-    /* Phase A: Warp 0 computes xi and H(xi || 0x04 || 0x04) for 32 keys */
-    if (tid < 32U) {
-        uint64_t xi_le[4];
-        mldsa_sha256_40_le(d_host_seed, global_base + (uint64_t)tid, xi_le);
-
-        uint64_t st[25];
-        st[0] = xi_le[0]; st[1] = xi_le[1]; st[2] = xi_le[2]; st[3] = xi_le[3];
-        st[4] = 0x00000000001F0404ULL;
-        #pragma unroll
-        for (int i = 5; i < 16; ++i) st[i] = 0ULL;
-        st[16] = 0x8000000000000000ULL;
-        #pragma unroll
-        for (int i = 17; i < 25; ++i) st[i] = 0ULL;
-
-        mldsa_keccak_f1600(st);
-
-        uint64_t *rho_dst = d_rho + (size_t)(block_key_base + tid) * 4;
-        rho_dst[0] = st[0]; rho_dst[1] = st[1]; rho_dst[2] = st[2]; rho_dst[3] = st[3];
-
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) sh_rhop[tid][i] = st[4 + i];
-    }
-    __syncthreads();
-
-    /* Phase B: All 256 threads run ExpandS (1 thread = 1 poly) using ONE unified
-       4-bit packing loop! Warps 0..3 write to SMEM sh_s1; warps 4..7 write to L2 d_s2_packed. */
+    /* Phase A: All 256 threads run ExpandS (nonce = warp_id, 0..7) */
     {
-        const uint32_t nonce = tid >> 5;  /* 0..7 (uniform per warp!) */
-        const uint32_t lkey  = tid & 31U; /* 0..31 */
+        const uint32_t nonce = tid >> 5;
+        const uint32_t lkey  = tid & 31U;
+        const uint64_t *rp   = d_rhop + (size_t)(block_key_base + lkey) * 8;
 
         uint64_t st[25];
         #pragma unroll
-        for (int i = 0; i < 8; ++i) st[i] = sh_rhop[lkey][i];
+        for (int i = 0; i < 8; ++i) st[i] = __ldg(rp + i);
         st[8] = (uint64_t)nonce | (0x1FULL << 16);
         #pragma unroll
         for (int i = 9; i < 16; ++i) st[i] = 0ULL;
@@ -875,151 +1000,112 @@ k_mldsa44_k1_expand_s_ntt(
             ? sh_s1[nonce][lkey]
             : (d_s2_packed + ((size_t)(block_key_base + lkey) * 4 + (nonce - 4U)) * 32);
 
-        uint32_t cnt = 0U;
-        uint32_t pack = 0U;
+        uint64_t buf  = 0ULL;
+        uint32_t bits = 0U;
+        uint32_t wout = 0U;
+
+        /* Squeeze 1: <= 272 nibbles -> words 0..14 (<= 240 nibbles = 30 words) are guaranteed safe */
         mldsa_keccak_f1600(st);
-        #pragma unroll
-        for (int w = 0; w < 15; ++w) {
-            uint64_t lane_w = st[w];
-            #pragma unroll
-            for (int nib = 0; nib < 16; ++nib) {
-                uint32_t t = (uint32_t)(lane_w & 0xFULL);
-                lane_w >>= 4;
-                if (t < 15U) {
-                    uint32_t enc = (uint32_t)(mldsa_coeff_from_nibble(t) + 2);
-                    pack |= (enc << ((cnt & 7U) << 2));
-                    cnt++;
-                    if ((cnt & 7U) == 0U) {
-                        dst[(cnt >> 3) - 1U] = pack;
-                        pack = 0U;
-                    }
-                }
-            }
-        }
-        #pragma unroll
-        for (int w = 15; w < 17; ++w) {
-            uint64_t lane_w = st[w];
-            #pragma unroll
-            for (int nib = 0; nib < 16; ++nib) {
-                uint32_t t = (uint32_t)(lane_w & 0xFULL);
-                lane_w >>= 4;
-                if (t < 15U && cnt < 256U) {
-                    uint32_t enc = (uint32_t)(mldsa_coeff_from_nibble(t) + 2);
-                    pack |= (enc << ((cnt & 7U) << 2));
-                    cnt++;
-                    if ((cnt & 7U) == 0U) {
-                        dst[(cnt >> 3) - 1U] = pack;
-                        pack = 0U;
-                    }
-                }
-            }
-        }
-        while (cnt < 256U) {
+        mldsa_expand_s_u64_fast(st[ 0], buf, bits, dst, wout);
+        mldsa_expand_s_u64_fast(st[ 1], buf, bits, dst, wout);
+        mldsa_expand_s_u64_fast(st[ 2], buf, bits, dst, wout);
+        mldsa_expand_s_u64_fast(st[ 3], buf, bits, dst, wout);
+        mldsa_expand_s_u64_fast(st[ 4], buf, bits, dst, wout);
+        mldsa_expand_s_u64_fast(st[ 5], buf, bits, dst, wout);
+        mldsa_expand_s_u64_fast(st[ 6], buf, bits, dst, wout);
+        mldsa_expand_s_u64_fast(st[ 7], buf, bits, dst, wout);
+        mldsa_expand_s_u64_fast(st[ 8], buf, bits, dst, wout);
+        mldsa_expand_s_u64_fast(st[ 9], buf, bits, dst, wout);
+        mldsa_expand_s_u64_fast(st[10], buf, bits, dst, wout);
+        mldsa_expand_s_u64_fast(st[11], buf, bits, dst, wout);
+        mldsa_expand_s_u64_fast(st[12], buf, bits, dst, wout);
+        mldsa_expand_s_u64_fast(st[13], buf, bits, dst, wout);
+        mldsa_expand_s_u64_fast(st[14], buf, bits, dst, wout);
+        mldsa_expand_s_u64_safe(st[15], buf, bits, dst, wout);
+        mldsa_expand_s_u64_safe(st[16], buf, bits, dst, wout);
+
+        /* Squeeze 2+ (usually completes within st[0..2] of squeeze 2) */
+        #pragma unroll 1
+        while (wout < 32U) {
             mldsa_keccak_f1600(st);
-            #pragma unroll
-            for (int w = 0; w < 17; ++w) {
-                if (cnt < 256U) {
-                    uint64_t lane_w = st[w];
-                    #pragma unroll
-                    for (int nib = 0; nib < 16; ++nib) {
-                        uint32_t t = (uint32_t)(lane_w & 0xFULL);
-                        lane_w >>= 4;
-                        if (t < 15U && cnt < 256U) {
-                            uint32_t enc = (uint32_t)(mldsa_coeff_from_nibble(t) + 2);
-                            pack |= (enc << ((cnt & 7U) << 2));
-                            cnt++;
-                            if ((cnt & 7U) == 0U) {
-                                dst[(cnt >> 3) - 1U] = pack;
-                                pack = 0U;
-                            }
-                        }
-                    }
-                }
-            }
+            mldsa_expand_s_u64_safe(st[ 0], buf, bits, dst, wout);
+            mldsa_expand_s_u64_safe(st[ 1], buf, bits, dst, wout);
+            mldsa_expand_s_u64_safe(st[ 2], buf, bits, dst, wout);
+            if (wout >= 32U) break;
+            mldsa_expand_s_u64_safe(st[ 3], buf, bits, dst, wout);
+            mldsa_expand_s_u64_safe(st[ 4], buf, bits, dst, wout);
+            mldsa_expand_s_u64_safe(st[ 5], buf, bits, dst, wout);
+            if (wout >= 32U) break;
+            mldsa_expand_s_u64_safe(st[ 6], buf, bits, dst, wout);
+            mldsa_expand_s_u64_safe(st[ 7], buf, bits, dst, wout);
+            mldsa_expand_s_u64_safe(st[ 8], buf, bits, dst, wout);
+            mldsa_expand_s_u64_safe(st[ 9], buf, bits, dst, wout);
+            mldsa_expand_s_u64_safe(st[10], buf, bits, dst, wout);
+            mldsa_expand_s_u64_safe(st[11], buf, bits, dst, wout);
+            mldsa_expand_s_u64_safe(st[12], buf, bits, dst, wout);
+            mldsa_expand_s_u64_safe(st[13], buf, bits, dst, wout);
+            mldsa_expand_s_u64_safe(st[14], buf, bits, dst, wout);
+            mldsa_expand_s_u64_safe(st[15], buf, bits, dst, wout);
+            mldsa_expand_s_u64_safe(st[16], buf, bits, dst, wout);
         }
     }
     __syncthreads();
 
-    /* Phase C: All 8 warps run warp-shuffle NTT over the 128 s1 polys (16 polys/warp) */
-    const uint32_t warp_id  = tid >> 5;
-    const uint32_t lane     = tid & 31U;
-    const uint32_t s1_shift = (lane & 7U) << 2;
-    const uint32_t s1_wsub  = lane >> 3;
+    /* Phase B: All 8 warps run contiguous-8 3-mul warp-shuffle NTT over 128 s1 polys */
+    const uint32_t warp_id = tid >> 5;
+    const uint32_t lane    = tid & 31U;
     #pragma unroll 1
     for (uint32_t p = warp_id; p < 128U; p += 8U) {
         const uint32_t lkey  = p >> 2;
         const uint32_t j_idx = p & 3U;
+        /* Single LDS loads all 8 consecutive 4-bit s1 coeffs [lane*8 .. lane*8+7] */
+        uint32_t w = sh_s1[j_idx][lkey][lane];
         int32_t a[8];
-        const uint32_t *src = sh_s1[j_idx][lkey];
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            uint32_t w = src[(r << 2) | s1_wsub];
-            a[r] = (int32_t)((w >> s1_shift) & 0xFU) - 2;
+            a[r] = (int32_t)((w >> (r << 2)) & 0xFU) - 2;
         }
         mldsa_warp_ntt(a, lane);
-        int32_t *dst = d_s1_hat + ((size_t)(block_key_base + lkey) * 4 + j_idx) * 256;
-        #pragma unroll
-        for (int r = 0; r < 8; ++r) {
-            dst[r * 32U + lane] = a[r];
-        }
+
+        /* 100% coalesced 128-bit int4 stores to standard d_s1_hat[key][j][idx] */
+        const uint32_t gkey = block_key_base + lkey;
+        int4 *dst4 = reinterpret_cast<int4 *>(d_s1_hat + ((size_t)gkey * 4 + j_idx) * 256);
+        dst4[lane * 2U + 0U] = make_int4(a[0], a[1], a[2], a[3]);
+        dst4[lane * 2U + 1U] = make_int4(a[4], a[5], a[6], a[7]);
     }
 }
 
-/* ─── Stage K2: ExpandA(rho) + streaming pointwise MAC into t_hat ─────────── */
+/* ─── Stage K2: Zero-__syncthreads() Bank-Swizzled ExpandA + Fused INTT/Pack ─ */
 
-/* Helper macro for K2: process one 23-bit candidate during squeezes 0..3
-   where cnt is guaranteed < 224 (no cnt < 256 check needed!). */
-#define MLDSA_K2_SAMPLE_FAST(VAL) do {                                   \
-    uint32_t _v = (VAL) & 0x7FFFFFU;                                     \
-    if (_v < (uint32_t)MLDSA_Q) {                                        \
-        int32_t _prod = mldsa_mont_mul((int32_t)_v, s1_ptr[cnt]);        \
-        atomicAdd(&t_dst[cnt], _prod);                                   \
-        cnt++;                                                           \
-    }                                                                    \
+#define MLDSA_K2_SAMPLE_FAST(VAL) do {                                           \
+    uint32_t _v = (VAL) & 0x7FFFFFU;                                             \
+    if (_v < (uint32_t)MLDSA_Q) {                                                \
+        int32_t _prod = mldsa_mont_mul((int32_t)_v, __ldg(s1_ptr + cnt));        \
+        atomicAdd(&sh_row[cnt ^ bxor], _prod);                                   \
+        cnt++;                                                                   \
+    }                                                                            \
 } while (0)
 
-#define MLDSA_K2_SAMPLE_SAFE(VAL) do {                                   \
-    uint32_t _v = (VAL) & 0x7FFFFFU;                                     \
-    if (_v < (uint32_t)MLDSA_Q && cnt < 256U) {                          \
-        int32_t _prod = mldsa_mont_mul((int32_t)_v, s1_ptr[cnt]);        \
-        atomicAdd(&t_dst[cnt], _prod);                                   \
-        cnt++;                                                           \
-    }                                                                    \
+#define MLDSA_K2_SAMPLE_SAFE(VAL) do {                                           \
+    uint32_t _v = (VAL) & 0x7FFFFFU;                                             \
+    if (_v < (uint32_t)MLDSA_Q && cnt < 256U) {                                  \
+        int32_t _prod = mldsa_mont_mul((int32_t)_v, __ldg(s1_ptr + cnt));        \
+        atomicAdd(&sh_row[cnt ^ bxor], _prod);                                   \
+        cnt++;                                                                   \
+    }                                                                            \
 } while (0)
 
-#define MLDSA_K2_GROUP3_FAST(W0, W1, W2) do {                            \
-    uint64_t _w0 = (W0), _w1 = (W1), _w2 = (W2);                         \
-    MLDSA_K2_SAMPLE_FAST((uint32_t)(_w0));                               \
-    MLDSA_K2_SAMPLE_FAST((uint32_t)(_w0 >> 24));                         \
-    MLDSA_K2_SAMPLE_FAST((uint32_t)(_w0 >> 48) | ((uint32_t)_w1 << 16)); \
-    MLDSA_K2_SAMPLE_FAST((uint32_t)(_w1 >>  8));                         \
-    MLDSA_K2_SAMPLE_FAST((uint32_t)(_w1 >> 32));                         \
-    MLDSA_K2_SAMPLE_FAST((uint32_t)(_w1 >> 56) | ((uint32_t)_w2 <<  8)); \
-    MLDSA_K2_SAMPLE_FAST((uint32_t)(_w2 >> 16));                         \
-    MLDSA_K2_SAMPLE_FAST((uint32_t)(_w2 >> 40));                         \
-} while (0)
-
-#define MLDSA_K2_GROUP3_SAFE(W0, W1, W2) do {                            \
-    uint64_t _w0 = (W0), _w1 = (W1), _w2 = (W2);                         \
-    MLDSA_K2_SAMPLE_SAFE((uint32_t)(_w0));                               \
-    MLDSA_K2_SAMPLE_SAFE((uint32_t)(_w0 >> 24));                         \
-    MLDSA_K2_SAMPLE_SAFE((uint32_t)(_w0 >> 48) | ((uint32_t)_w1 << 16)); \
-    MLDSA_K2_SAMPLE_SAFE((uint32_t)(_w1 >>  8));                         \
-    MLDSA_K2_SAMPLE_SAFE((uint32_t)(_w1 >> 32));                         \
-    MLDSA_K2_SAMPLE_SAFE((uint32_t)(_w1 >> 56) | ((uint32_t)_w2 <<  8)); \
-    MLDSA_K2_SAMPLE_SAFE((uint32_t)(_w2 >> 16));                         \
-    MLDSA_K2_SAMPLE_SAFE((uint32_t)(_w2 >> 40));                         \
-} while (0)
-
-/* 128 threads/block = 8 keys/block (16 threads/key, 3 blocks/SM = 384 threads/SM
-   on RTX 4090's 100 KB SMEM/SM, 170-reg budget -> ZERO local spills!).
-   Accumulates into 32 KB SMEM sh_t_hat[8][4][256] (ZERO global L2 atomics and
-   ZERO cudaMemsetAsync!), then fuses warp-shuffle INTT + s2 + Power2Round_hi +
-   10-bit pack directly out of SMEM into compact L2 d_pk_t1 (1,280 B/key = 3.2x
-   smaller than d_t_hat, saving 22 MB of L2 capacity!). ZERO __syncthreads()! */
+/* 128 threads/block = 4 warps = 8 keys/block (3 blocks/SM = 384 threads/SM).
+   - Each warp independently owns 2 keys (zero __syncthreads() in entire kernel!).
+   - ExpandA: 16 threads/key (i = (tid>>2)&3, j = tid&3), XOR bank-swizzle
+     `bxor = ((lkey & 1) << 4) | (i << 2)` eliminates cross-row and cross-key
+     SMEM bank conflicts on ATOMS.ADD while keeping int4 alignment for INTT!
+   - Fused INTT + Pack: contiguous-8 3-mul __ldg INTT + single-load s2 +
+     Power2Round_hi + 1-shuffle register 10-bit packing staged via sh_row for
+     100% coalesced L2 d_pk_t1_be stores. */
 static __global__ void __launch_bounds__(128, 3)
 k_mldsa44_k2_expand_a_mac(
-    const int * __restrict__ d_done,
+    const int      * __restrict__ d_done,
     const uint64_t * __restrict__ d_rho,        /* [B * 4] */
     const int32_t  * __restrict__ d_s1_hat,     /* [B * 4 * 256] */
     const uint32_t * __restrict__ d_s2_packed,  /* [B * 4 * 32] */
@@ -1027,26 +1113,28 @@ k_mldsa44_k2_expand_a_mac(
 {
     if (__ldg(d_done) != 0) return;
 
-    __shared__ int32_t sh_t_hat[8][4][256]; /* 32,768 B */
+    __shared__ int32_t sh_t_hat[8][4][256]; /* 32,768 B exact */
 
-    const uint32_t tid  = threadIdx.x;
-    const uint32_t lkey = tid >> 4;   /* 0..7 */
-    const uint32_t sub  = tid & 15U;  /* 0..15 */
-    const uint32_t j    = sub >> 2;   /* 0..3 */
-    const uint32_t i    = sub & 3U;   /* 0..3 */
-    const uint32_t key  = blockIdx.x * 8U + lkey;
+    const uint32_t tid     = threadIdx.x;
+    const uint32_t warp_id = tid >> 5;
+    const uint32_t lane    = tid & 31U;
+    const uint32_t lkey    = tid >> 4;          /* 0..7 (warp_id*2 + (lane>>4)) */
+    const uint32_t i       = (tid >> 2) & 3U;   /* 0..3 */
+    const uint32_t j       = tid & 3U;          /* 0..3 */
+    const uint32_t key     = blockIdx.x * 8U + lkey;
 
-    /* Zero sh_t_hat[lkey][i][0..255] cooperatively across the 4 j-threads (int4 stores) */
-    int4 *sh_row_v = reinterpret_cast<int4 *>(sh_t_hat[lkey][i]);
+    /* Warp-local zeroing of this warp's 2 keys (512 int4 = 8 KB) -> __syncwarp() only! */
+    int4 *warp_sh4 = reinterpret_cast<int4 *>(&sh_t_hat[warp_id * 2U][0][0]);
     #pragma unroll
     for (uint32_t q = 0U; q < 16U; ++q) {
-        sh_row_v[q * 4U + j] = make_int4(0, 0, 0, 0);
+        warp_sh4[q * 32U + lane] = make_int4(0, 0, 0, 0);
     }
     __syncwarp();
 
     const uint64_t *rho_ptr = d_rho + (size_t)key * 4;
     const int32_t  *s1_ptr  = d_s1_hat + ((size_t)key * 4 + j) * 256;
-    int32_t        *t_dst   = sh_t_hat[lkey][i];
+    int32_t        *sh_row  = sh_t_hat[lkey][i];
+    const uint32_t  bxor    = ((lkey & 1U) << 4) | (i << 2);
 
     uint64_t st[25];
     st[0] = __ldg(rho_ptr + 0);
@@ -1061,39 +1149,52 @@ k_mldsa44_k2_expand_a_mac(
 
     uint32_t cnt = 0U;
 
-    /* First 4 squeezes produce <= 4 * 56 = 224 samples (< 256 always) */
+    /* Compact squeezes 0..3 (<= 224 samples, no cnt < 256 check needed) */
     #pragma unroll 1
     for (int sq = 0; sq < 4; ++sq) {
         mldsa_keccak_f1600(st);
-        MLDSA_K2_GROUP3_FAST(st[ 0], st[ 1], st[ 2]);
-        MLDSA_K2_GROUP3_FAST(st[ 3], st[ 4], st[ 5]);
-        MLDSA_K2_GROUP3_FAST(st[ 6], st[ 7], st[ 8]);
-        MLDSA_K2_GROUP3_FAST(st[ 9], st[10], st[11]);
-        MLDSA_K2_GROUP3_FAST(st[12], st[13], st[14]);
-        MLDSA_K2_GROUP3_FAST(st[15], st[16], st[17]);
-        MLDSA_K2_GROUP3_FAST(st[18], st[19], st[20]);
+        #pragma unroll
+        for (int g = 0; g < 7; ++g) {
+            uint64_t w0 = st[3 * g + 0];
+            uint64_t w1 = st[3 * g + 1];
+            uint64_t w2 = st[3 * g + 2];
+            MLDSA_K2_SAMPLE_FAST((uint32_t)(w0));
+            MLDSA_K2_SAMPLE_FAST((uint32_t)(w0 >> 24));
+            MLDSA_K2_SAMPLE_FAST((uint32_t)(w0 >> 48) | ((uint32_t)w1 << 16));
+            MLDSA_K2_SAMPLE_FAST((uint32_t)(w1 >>  8));
+            MLDSA_K2_SAMPLE_FAST((uint32_t)(w1 >> 32));
+            MLDSA_K2_SAMPLE_FAST((uint32_t)(w1 >> 56) | ((uint32_t)w2 <<  8));
+            MLDSA_K2_SAMPLE_FAST((uint32_t)(w2 >> 16));
+            MLDSA_K2_SAMPLE_FAST((uint32_t)(w2 >> 40));
+        }
     }
 
     /* Squeeze 5+ until 256 coefficients accepted */
+    #pragma unroll 1
     while (cnt < 256U) {
         mldsa_keccak_f1600(st);
-        MLDSA_K2_GROUP3_SAFE(st[ 0], st[ 1], st[ 2]);
-        MLDSA_K2_GROUP3_SAFE(st[ 3], st[ 4], st[ 5]);
-        MLDSA_K2_GROUP3_SAFE(st[ 6], st[ 7], st[ 8]);
-        MLDSA_K2_GROUP3_SAFE(st[ 9], st[10], st[11]);
-        MLDSA_K2_GROUP3_SAFE(st[12], st[13], st[14]);
-        MLDSA_K2_GROUP3_SAFE(st[15], st[16], st[17]);
-        MLDSA_K2_GROUP3_SAFE(st[18], st[19], st[20]);
+        #pragma unroll
+        for (int g = 0; g < 7; ++g) {
+            uint64_t w0 = st[3 * g + 0];
+            uint64_t w1 = st[3 * g + 1];
+            uint64_t w2 = st[3 * g + 2];
+            MLDSA_K2_SAMPLE_SAFE((uint32_t)(w0));
+            MLDSA_K2_SAMPLE_SAFE((uint32_t)(w0 >> 24));
+            MLDSA_K2_SAMPLE_SAFE((uint32_t)(w0 >> 48) | ((uint32_t)w1 << 16));
+            MLDSA_K2_SAMPLE_SAFE((uint32_t)(w1 >>  8));
+            MLDSA_K2_SAMPLE_SAFE((uint32_t)(w1 >> 32));
+            MLDSA_K2_SAMPLE_SAFE((uint32_t)(w1 >> 56) | ((uint32_t)w2 <<  8));
+            MLDSA_K2_SAMPLE_SAFE((uint32_t)(w2 >> 16));
+            MLDSA_K2_SAMPLE_SAFE((uint32_t)(w2 >> 40));
+        }
     }
 
     __syncwarp();
 
-    /* Fused INTT + s2 + Power2Round_hi + 10-bit pack directly from SMEM!
-       Each warp already owns 2 complete keys (lkey = warp_id*2, warp_id*2+1). */
-    const uint32_t warp_id = tid >> 5;
-    const uint32_t lane    = tid & 31U;
-    const uint32_t s2_shift = (lane & 7U) << 2;
-    const uint32_t s2_wsub  = lane >> 3;
+    /* Fused contiguous-8 INTT + single-load s2 + Power2Round_hi + 1-shuffle
+       register 10-bit packing staged via sh_row for coalesced L2 stores! */
+    const uint32_t pair_g = lane >> 1;
+    const uint32_t is_odd = lane & 1U;
 
     #pragma unroll 1
     for (uint32_t dk = 0U; dk < 2U; ++dk) {
@@ -1101,55 +1202,58 @@ k_mldsa44_k2_expand_a_mac(
         const uint32_t gk = blockIdx.x * 8U + lk;
         #pragma unroll 1
         for (uint32_t row = 0U; row < 4U; ++row) {
-            int32_t *sh_row = sh_t_hat[lk][row];
+            int32_t *sr = sh_t_hat[lk][row];
+            const uint32_t bx4 = (((lk & 1U) << 4) | (row << 2)) >> 2;
+            const int4 *sr4 = reinterpret_cast<const int4 *>(sr);
+            const uint32_t base4 = (lane * 2U) ^ bx4;
+            int4 v0 = sr4[base4];
+            int4 v1 = sr4[base4 ^ 1U];
             int32_t a[8];
-            #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                a[r] = mldsa_reduce32(sh_row[r * 32U + lane]);
-            }
-            __syncwarp();
+            a[0] = mldsa_reduce32(v0.x); a[1] = mldsa_reduce32(v0.y);
+            a[2] = mldsa_reduce32(v0.z); a[3] = mldsa_reduce32(v0.w);
+            a[4] = mldsa_reduce32(v1.x); a[5] = mldsa_reduce32(v1.y);
+            a[6] = mldsa_reduce32(v1.z); a[7] = mldsa_reduce32(v1.w);
 
             mldsa_warp_intt_from_pw(a, lane);
 
-            const uint32_t *s2_ptr = d_s2_packed + ((size_t)gk * 4 + row) * 32;
-            uint8_t *pack_buf = reinterpret_cast<uint8_t *>(sh_row);
+            /* 1 single coalesced LDG loads all 8 consecutive s2 values [lane*8..lane*8+7] */
+            uint32_t s2_word = __ldg(d_s2_packed + ((size_t)gk * 4 + row) * 32 + lane);
+            uint32_t c[8];
             #pragma unroll
             for (int r = 0; r < 8; ++r) {
-                uint32_t s2_word = s2_ptr[(r << 2) | s2_wsub];
-                int32_t  s2_val  = (int32_t)((s2_word >> s2_shift) & 0xFU) - 2;
-                int32_t  v = mldsa_reduce32(a[r] + s2_val);
+                int32_t s2_val = (int32_t)((s2_word >> (r << 2)) & 0xFU) - 2;
+                int32_t v = mldsa_reduce32(a[r] + s2_val);
                 v += (v >> 31) & MLDSA_Q;
-                uint32_t c0 = (uint32_t)((v + 4095) >> 13);
-                uint32_t c1 = __shfl_down_sync(0xFFFFFFFFU, c0, 1);
-                uint32_t c2 = __shfl_down_sync(0xFFFFFFFFU, c0, 2);
-                uint32_t c3 = __shfl_down_sync(0xFFFFFFFFU, c0, 3);
-                if ((lane & 3U) == 0U) {
-                    uint8_t *p = pack_buf + (r * 8U + (lane >> 2)) * 5U;
-                    p[0] = (uint8_t)(c0);
-                    p[1] = (uint8_t)((c0 >> 8) | (c1 << 2));
-                    p[2] = (uint8_t)((c1 >> 6) | (c2 << 4));
-                    p[3] = (uint8_t)((c2 >> 4) | (c3 << 6));
-                    p[4] = (uint8_t)(c3 >> 2);
-                }
+                c[r] = (uint32_t)((v + 4095) >> 13);
+            }
+
+            /* Pack 8 consecutive 10-bit values -> 10 bytes in (w0, w1, w2_lo16) */
+            uint32_t w0 = c[0] | (c[1] << 10) | (c[2] << 20) | (c[3] << 30);
+            uint32_t w1 = (c[3] >> 2) | (c[4] << 8) | (c[5] << 18) | (c[6] << 28);
+            uint32_t w2 = (c[6] >> 4) | (c[7] << 6); /* 16 valid bits */
+
+            /* 1 shuffle finishes word 2; stage through sh_row for coalesced L2 stores */
+            uint32_t p0 = __shfl_down_sync(0xFFFFFFFFU, w0, 1);
+            uint32_t *sh_u = reinterpret_cast<uint32_t *>(sr);
+            if (!is_odd) {
+                sh_u[pair_g * 5U + 0U] = __byte_perm(w0, 0, 0x0123);
+                sh_u[pair_g * 5U + 1U] = __byte_perm(w1, 0, 0x0123);
+                sh_u[pair_g * 5U + 2U] = __byte_perm(w2 | (p0 << 16), 0, 0x0123);
+            } else {
+                sh_u[pair_g * 5U + 3U] = __byte_perm((w0 >> 16) | (w1 << 16), 0, 0x0123);
+                sh_u[pair_g * 5U + 4U] = __byte_perm((w1 >> 16) | (w2 << 16), 0, 0x0123);
             }
             __syncwarp();
-
-            /* Coalesced 32-bit byte-swapped write of 80 big-endian words (320 B) to L2 d_pk_t1_be */
-            const uint32_t *src_u32 = reinterpret_cast<const uint32_t *>(sh_row);
             uint32_t *dst_u32 = d_pk_t1_be + (size_t)gk * 320 + row * 80U;
-            dst_u32[lane]      = __byte_perm(src_u32[lane],      0, 0x0123);
-            dst_u32[lane + 32] = __byte_perm(src_u32[lane + 32], 0, 0x0123);
-            if (lane < 16U) {
-                dst_u32[lane + 64] = __byte_perm(src_u32[lane + 64], 0, 0x0123);
-            }
+            dst_u32[lane]      = sh_u[lane];
+            dst_u32[lane + 32] = sh_u[lane + 32];
+            if (lane < 16U) dst_u32[lane + 64] = sh_u[lane + 64];
         }
     }
 }
 
 #undef MLDSA_K2_SAMPLE_FAST
 #undef MLDSA_K2_SAMPLE_SAFE
-#undef MLDSA_K2_GROUP3_FAST
-#undef MLDSA_K2_GROUP3_SAFE
 
 /* ─── Stage K3: Warp-shuffle INTT + s2 + Power2Round_hi + 21-block SHA-256 ── */
 
@@ -1201,8 +1305,8 @@ static __device__ __forceinline__ void mldsa_sha256_compress_w16_fma(
 }
 
 /* Pure 21-block ADD_FMA SHA-256 of pk = rho[32] || t1[1280] -> pk_hash[8].
-   1 thread per key, ZERO SMEM, ZERO barriers, 100% lane utilization! */
-static __global__ void __launch_bounds__(64, 4)
+   32 threads/block (384 blocks = exact 3 blocks/SM, ZERO wave tail!), uint4 loads. */
+static __global__ void __launch_bounds__(32, 6)
 k_mldsa44_k3_intt_pkhash(
     const int      * __restrict__ d_done,
     const uint64_t * __restrict__ d_rho,        /* [B * 4] */
@@ -1212,7 +1316,7 @@ k_mldsa44_k3_intt_pkhash(
 {
     if (__ldg(d_done) != 0) return;
 
-    const uint32_t key = blockIdx.x * 64U + threadIdx.x;
+    const uint32_t key = blockIdx.x * 32U + threadIdx.x;
     const uint64_t *rp = d_rho + (size_t)key * 4;
     const uint32_t *tp = d_pk_t1_be + (size_t)key * 320;
 
@@ -1229,30 +1333,45 @@ k_mldsa44_k3_intt_pkhash(
         W[2 * w + 0] = __byte_perm((uint32_t)v, 0, 0x0123);
         W[2 * w + 1] = __byte_perm((uint32_t)(v >> 32), 0, 0x0123);
     }
-    #pragma unroll
-    for (int w = 0; w < 8; ++w) W[8 + w] = __ldg(tp + w);
+    const uint4 *tp4 = reinterpret_cast<const uint4 *>(tp);
+    {
+        uint4 v0 = __ldg(tp4 + 0);
+        uint4 v1 = __ldg(tp4 + 1);
+        W[ 8]=v0.x; W[ 9]=v0.y; W[10]=v0.z; W[11]=v0.w;
+        W[12]=v1.x; W[13]=v1.y; W[14]=v1.z; W[15]=v1.w;
+    }
     mldsa_sha256_compress_w16_fma(sha, W, fma_one);
 
-    /* Blocks 1..19: t1[8..311] (19 full 16-word blocks) */
+    /* Blocks 1..19: t1[8..311] (19 full 16-word blocks via aligned 128-bit LDG) */
     #pragma unroll 1
     for (int blk = 0; blk < 19; ++blk) {
-        const uint32_t *bp = tp + 8 + blk * 16;
-        #pragma unroll
-        for (int w = 0; w < 16; ++w) W[w] = __ldg(bp + w);
+        const uint4 *bp4 = tp4 + 2 + blk * 4;
+        uint4 v0 = __ldg(bp4 + 0);
+        uint4 v1 = __ldg(bp4 + 1);
+        uint4 v2 = __ldg(bp4 + 2);
+        uint4 v3 = __ldg(bp4 + 3);
+        W[ 0]=v0.x; W[ 1]=v0.y; W[ 2]=v0.z; W[ 3]=v0.w;
+        W[ 4]=v1.x; W[ 5]=v1.y; W[ 6]=v1.z; W[ 7]=v1.w;
+        W[ 8]=v2.x; W[ 9]=v2.y; W[10]=v2.z; W[11]=v2.w;
+        W[12]=v3.x; W[13]=v3.y; W[14]=v3.z; W[15]=v3.w;
         mldsa_sha256_compress_w16_fma(sha, W, fma_one);
     }
 
     /* Final Block 20: t1[312..319] || 0x80000000 || 0..0 || 10496 */
-    #pragma unroll
-    for (int w = 0; w < 8; ++w) W[w] = __ldg(tp + 312 + w);
+    {
+        uint4 v0 = __ldg(tp4 + 78);
+        uint4 v1 = __ldg(tp4 + 79);
+        W[0]=v0.x; W[1]=v0.y; W[2]=v0.z; W[3]=v0.w;
+        W[4]=v1.x; W[5]=v1.y; W[6]=v1.z; W[7]=v1.w;
+    }
     W[ 8] = 0x80000000U;
     W[ 9] = 0U; W[10] = 0U; W[11] = 0U; W[12] = 0U; W[13] = 0U; W[14] = 0U;
     W[15] = 10496U;
     mldsa_sha256_compress_w16_fma(sha, W, fma_one);
 
-    uint32_t *out = d_pk_hash + (size_t)key * 8;
-    #pragma unroll
-    for (int w = 0; w < 8; ++w) out[w] = sha[w];
+    uint4 *out4 = reinterpret_cast<uint4 *>(d_pk_hash + (size_t)key * 8);
+    out4[0] = make_uint4(sha[0], sha[1], sha[2], sha[3]);
+    out4[1] = make_uint4(sha[4], sha[5], sha[6], sha[7]);
 }
 
 /* ─── Stage K4: ADD_FMA Hoisted Bump Sweep + Cold Exact & Off-Curve Verify ── */
@@ -1391,8 +1510,8 @@ static __device__ __noinline__ bool mldsa_k4_cold_verify(
     uint32_t bump,
     const uint8_t * __restrict__ d_host_seed,
     uint64_t global_key_idx,
-    const uint8_t * __restrict__ prefix, ulong prefix_len,
-    const uint8_t * __restrict__ suffix, ulong suffix_len,
+    const uint8_t * __restrict__ d_patterns,
+    uint64_t patterns_len,
     uint32_t dop_required,
     int     * __restrict__ d_done,
     uint8_t * __restrict__ d_out)
@@ -1410,6 +1529,20 @@ static __device__ __noinline__ bool mldsa_k4_cold_verify(
     } else if (MULTI) {
         matched = fd_base58_check_match_any_32_words(dig);
     } else {
+        const uint8_t *prefix = d_patterns;
+        ulong prefix_len = 0UL;
+        const uint8_t *suffix = d_patterns;
+        ulong suffix_len = 0UL;
+        if (patterns_len >= 4ULL) {
+            uint32_t n_pat = 0U;
+            memcpy(&n_pat, d_patterns, 4);
+            if (n_pat == 1U) {
+                prefix_len = d_patterns[6];
+                prefix = d_patterns + 7;
+                suffix_len = d_patterns[7 + prefix_len];
+                suffix = d_patterns + 8 + prefix_len;
+            }
+        }
         matched = fd_base58_check_match_32_words(dig, prefix, prefix_len, suffix, suffix_len);
     }
     if (!matched) return false;
@@ -1447,16 +1580,201 @@ static __device__ __noinline__ bool mldsa_k4_cold_verify(
     return true;
 }
 
-/* K4: 256 threads/block:
-   - Any mode (!CANONICAL): 16 threads/key (16 keys/block), each thread sweeps 16 bumps (all 256).
-   - Canonical mode (CANONICAL): 8 threads/key (32 keys/block), each thread checks 1 bump in 255..248. */
+/* Shared inner bump-hash body: reading directly from block/warp-uniform `sh` keeps
+   all 29 hoisted constants in Uniform Registers (UR) -> 43 regs, 0 spills, 100% SM occ. */
 template <bool MULTI, bool PREFIX_FAST, bool DOPPLER, bool CANONICAL>
-static __global__ void __launch_bounds__(256, 3)
-k_mldsa44_k4_bump_sweep(
+static __device__ __forceinline__ bool mldsa_k4_eval_bump(
+    const MldsaK4Precomp &sh,
+    uint32_t bump,
+    uint32_t one,
+    const uint32_t * __restrict__ pkh_ptr,
     const uint8_t  * __restrict__ d_host_seed,
     const uint64_t * __restrict__ d_key_base,
     uint64_t batch_offset,
-    const uint32_t * __restrict__ d_pk_hash,   /* [B * 8] */
+    uint32_t key,
+    const uint8_t  * __restrict__ d_patterns,
+    uint64_t patterns_len,
+    uint32_t dop_required,
+    int      * __restrict__ d_done,
+    uint8_t  * __restrict__ d_out)
+{
+    const uint32_t w11 = sh.w11_base | (bump << 16);
+
+    /* Rounds 0..11 completed in 3 adds */
+    uint32_t t1_r11 = MLDSA_ADD_FMA(sh.r11_t1_base, w11, one);
+    uint32_t a = MLDSA_ADD_FMA(sh.r11_t2, t1_r11, one);
+    uint32_t b = sh.sr10[0], c = sh.sr10[1], d = sh.sr10[2];
+    uint32_t e = MLDSA_ADD_FMA(sh.sr10[3], t1_r11, one);
+    uint32_t f = sh.sr10[4], g = sh.sr10[5], h;
+
+    /* Rounds 12..14 (W[12..14] = 0, h+K precomputed) */
+    {
+        uint32_t _t1 = MLDSA_ADD_FMA(sh.r12_h_k12, CH(e, f, g), one);
+        _t1 = MLDSA_ADD_FMA(_t1, EP1(e), one);
+        uint32_t _t2 = MLDSA_ADD_FMA(EP0(a), MAJ(a, b, c), one);
+        h = g; g = f; f = e;
+        e = MLDSA_ADD_FMA(d, _t1, one);
+        d = c; c = b; b = a;
+        a = MLDSA_ADD_FMA(_t1, _t2, one);
+    }
+    {
+        uint32_t _t1 = MLDSA_ADD_FMA(sh.r13_h_k13, CH(e, f, g), one);
+        _t1 = MLDSA_ADD_FMA(_t1, EP1(e), one);
+        uint32_t _t2 = MLDSA_ADD_FMA(EP0(a), MAJ(a, b, c), one);
+        h = g; g = f; f = e;
+        e = MLDSA_ADD_FMA(d, _t1, one);
+        d = c; c = b; b = a;
+        a = MLDSA_ADD_FMA(_t1, _t2, one);
+    }
+    {
+        uint32_t _t1 = MLDSA_ADD_FMA(sh.r14_h_k14, CH(e, f, g), one);
+        _t1 = MLDSA_ADD_FMA(_t1, EP1(e), one);
+        uint32_t _t2 = MLDSA_ADD_FMA(EP0(a), MAJ(a, b, c), one);
+        h = g; g = f; f = e;
+        e = MLDSA_ADD_FMA(d, _t1, one);
+        d = c; c = b; b = a;
+        a = MLDSA_ADD_FMA(_t1, _t2, one);
+    }
+    /* Round 15 (W[15] = 0, K[15] = 0xc19bf174U) */
+    MLDSA_SHA_R_WK_FMA(0xc19bf174U, one);
+
+    /* Rolling message schedule W[0..15] populated with W[16..31] */
+    uint32_t W[16];
+    W[0] = sh.w16;
+    MLDSA_SHA_R_WK_FMA(sh.w16_k16, one); /* r16 */
+
+    W[1] = sh.w17;
+    MLDSA_SHA_R_WK_FMA(sh.w17_k17, one); /* r17 */
+
+    uint32_t w18 = MLDSA_ADD_FMA(sh.c18, w11, one); W[2] = w18;
+    MLDSA_SHA_R_FMA(0x0fc19dc6U, w18, one); /* r18 */
+
+    W[3] = sh.w19;
+    MLDSA_SHA_R_WK_FMA(sh.w19_k19, one); /* r19 */
+
+    uint32_t w20 = MLDSA_ADD_FMA(SIG1(w18), sh.c20, one); W[4] = w20;
+    MLDSA_SHA_R_FMA(0x2de92c6fU, w20, one); /* r20 */
+
+    W[5] = sh.w21;
+    MLDSA_SHA_R_WK_FMA(sh.w21_k21, one); /* r21 */
+
+    uint32_t w22 = MLDSA_ADD_FMA(SIG1(w20), sh.c22, one); W[6] = w22;
+    MLDSA_SHA_R_FMA(0x5cb0a9dcU, w22, one); /* r22 */
+
+    W[7] = sh.w23;
+    MLDSA_SHA_R_WK_FMA(sh.w23_k23, one); /* r23 */
+
+    uint32_t w24 = MLDSA_ADD_FMA(SIG1(w22), sh.c24, one); W[8] = w24;
+    MLDSA_SHA_R_FMA(0x983e5152U, w24, one); /* r24 */
+
+    uint32_t w25 = MLDSA_ADD_FMA(w18, sh.c25, one); W[9] = w25;
+    MLDSA_SHA_R_FMA(0xa831c66dU, w25, one); /* r25 */
+
+    uint32_t w26 = MLDSA_ADD_FMA(MLDSA_ADD_FMA(SIG1(w24), SIG0(w11), one), sh.c26, one); W[10] = w26;
+    MLDSA_SHA_R_FMA(0xb00327c8U, w26, one); /* r26 */
+
+    uint32_t w27 = MLDSA_ADD_FMA(MLDSA_ADD_FMA(SIG1(w25), w20, one), w11, one); W[11] = w27;
+    MLDSA_SHA_R_FMA(0xbf597fc7U, w27, one); /* r27 */
+
+    uint32_t w28 = MLDSA_ADD_FMA(SIG1(w26), sh.w21, one); W[12] = w28;
+    MLDSA_SHA_R_FMA(0xc6e00bf3U, w28, one); /* r28 */
+
+    uint32_t w29 = MLDSA_ADD_FMA(SIG1(w27), w22, one); W[13] = w29;
+    MLDSA_SHA_R_FMA(0xd5a79147U, w29, one); /* r29 */
+
+    uint32_t w30 = MLDSA_ADD_FMA(SIG1(w28), sh.w23, one); W[14] = w30;
+    MLDSA_SHA_R_FMA(0x06ca6351U, w30, one); /* r30 */
+
+    uint32_t w31 = MLDSA_ADD_FMA(MLDSA_ADD_FMA(SIG1(w29), w24, one), sh.c31, one); W[15] = w31;
+    MLDSA_SHA_R_FMA(0x14292967U, w31, one); /* r31 */
+
+    /* r32 uses hoisted c32 = SIG0(w17) + w16 */
+    {
+        uint32_t _w32 = MLDSA_ADD_FMA(MLDSA_ADD_FMA(SIG1(w30), w25, one), sh.c32, one);
+        W[0] = _w32;
+        MLDSA_SHA_R_FMA(0x27b70a85U, _w32, one);
+    }
+
+    /* Block-0 rounds 33..63 */
+    MLDSA_SHA_R_ROLL_FMA(0x2e1b2138U, 33, one);
+    MLDSA_SHA_R_ROLL_FMA(0x4d2c6dfcU, 34, one); MLDSA_SHA_R_ROLL_FMA(0x53380d13U, 35, one);
+    MLDSA_SHA_R_ROLL_FMA(0x650a7354U, 36, one); MLDSA_SHA_R_ROLL_FMA(0x766a0abbU, 37, one);
+    MLDSA_SHA_R_ROLL_FMA(0x81c2c92eU, 38, one); MLDSA_SHA_R_ROLL_FMA(0x92722c85U, 39, one);
+    MLDSA_SHA_R_ROLL_FMA(0xa2bfe8a1U, 40, one); MLDSA_SHA_R_ROLL_FMA(0xa81a664bU, 41, one);
+    MLDSA_SHA_R_ROLL_FMA(0xc24b8b70U, 42, one); MLDSA_SHA_R_ROLL_FMA(0xc76c51a3U, 43, one);
+    MLDSA_SHA_R_ROLL_FMA(0xd192e819U, 44, one); MLDSA_SHA_R_ROLL_FMA(0xd6990624U, 45, one);
+    MLDSA_SHA_R_ROLL_FMA(0xf40e3585U, 46, one); MLDSA_SHA_R_ROLL_FMA(0x106aa070U, 47, one);
+    MLDSA_SHA_R_ROLL_FMA(0x19a4c116U, 48, one); MLDSA_SHA_R_ROLL_FMA(0x1e376c08U, 49, one);
+    MLDSA_SHA_R_ROLL_FMA(0x2748774cU, 50, one); MLDSA_SHA_R_ROLL_FMA(0x34b0bcb5U, 51, one);
+    MLDSA_SHA_R_ROLL_FMA(0x391c0cb3U, 52, one); MLDSA_SHA_R_ROLL_FMA(0x4ed8aa4aU, 53, one);
+    MLDSA_SHA_R_ROLL_FMA(0x5b9cca4fU, 54, one); MLDSA_SHA_R_ROLL_FMA(0x682e6ff3U, 55, one);
+    MLDSA_SHA_R_ROLL_FMA(0x748f82eeU, 56, one); MLDSA_SHA_R_ROLL_FMA(0x78a5636fU, 57, one);
+    MLDSA_SHA_R_ROLL_FMA(0x84c87814U, 58, one); MLDSA_SHA_R_ROLL_FMA(0x8cc70208U, 59, one);
+    MLDSA_SHA_R_ROLL_FMA(0x90befffaU, 60, one); MLDSA_SHA_R_ROLL_FMA(0xa4506cebU, 61, one);
+    MLDSA_SHA_R_ROLL_FMA(0xbef9a3f7U, 62, one); MLDSA_SHA_R_ROLL_FMA(0xc67178f2U, 63, one);
+
+    uint32_t s0 = MLDSA_ADD_FMA(a, 0x6a09e667U, one);
+    uint32_t s1 = MLDSA_ADD_FMA(b, 0xbb67ae85U, one);
+    uint32_t s2 = MLDSA_ADD_FMA(c, 0x3c6ef372U, one);
+    uint32_t s3 = MLDSA_ADD_FMA(d, 0xa54ff53aU, one);
+    uint32_t s4 = MLDSA_ADD_FMA(e, 0x510e527fU, one);
+    uint32_t s5 = MLDSA_ADD_FMA(f, 0x9b05688cU, one);
+    uint32_t s6 = MLDSA_ADD_FMA(g, 0x1f83d9abU, one);
+    uint32_t s7 = MLDSA_ADD_FMA(h, 0x5be0cd19U, one);
+
+    /* Block 1: 100% precomputed W1[r] + K[r] in __constant__ memory */
+    a = s0; b = s1; c = s2; d = s3;
+    e = s4; f = s5; g = s6; h = s7;
+
+    #pragma unroll
+    for (int r = 0; r < 63; ++r) {
+        MLDSA_SHA_R_WK_FMA(d_mldsa_w1_k[r], one);
+    }
+
+    bool maybe;
+    if (!DOPPLER && PREFIX_FAST) {
+        uint32_t t1 = MLDSA_ADD_FMA(h, d_mldsa_w1_k[63], one);
+        t1 = MLDSA_ADD_FMA(t1, CH(e, f, g), one);
+        t1 = MLDSA_ADD_FMA(t1, EP1(e), one);
+        uint32_t t2 = MLDSA_ADD_FMA(EP0(a), MAJ(a, b, c), one);
+        uint32_t o0 = MLDSA_ADD_FMA(s0, MLDSA_ADD_FMA(t1, t2, one), one);
+        maybe = vanity_ff_check_prefix32(o0);
+    } else {
+        MLDSA_SHA_R_WK_FMA(d_mldsa_w1_k[63], one);
+        uint32_t dig[8] = {
+            MLDSA_ADD_FMA(s0, a, one), MLDSA_ADD_FMA(s1, b, one),
+            MLDSA_ADD_FMA(s2, c, one), MLDSA_ADD_FMA(s3, d, one),
+            MLDSA_ADD_FMA(s4, e, one), MLDSA_ADD_FMA(s5, f, one),
+            MLDSA_ADD_FMA(s6, g, one), MLDSA_ADD_FMA(s7, h, one)
+        };
+        if (DOPPLER) {
+            maybe = (mldsa_doppler_count_be(dig) >= dop_required);
+        } else {
+            maybe = vanity_ff_maybe_match(dig);
+        }
+    }
+
+    if (__builtin_expect(maybe, 0)) {
+        uint64_t gkey_idx = *d_key_base + batch_offset + (uint64_t)key;
+        if (mldsa_k4_cold_verify<MULTI, DOPPLER, CANONICAL>(
+                pkh_ptr, bump, d_host_seed, gkey_idx,
+                d_patterns, patterns_len,
+                dop_required, d_done, d_out)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* K4 Any-bump mode: 1 block (128 threads) = 1 key, 2 bumps/thread, scalar block-uniform
+   __shared__ MldsaK4Precomp sh -> 43 regs, 0 spills, 1024+ threads/SM! */
+template <bool MULTI, bool PREFIX_FAST, bool DOPPLER>
+static __global__ void __launch_bounds__(128, 8)
+k_mldsa44_k4_any(
+    const uint8_t  * __restrict__ d_host_seed,
+    const uint64_t * __restrict__ d_key_base,
+    uint64_t batch_offset,
+    const uint32_t * __restrict__ d_pk_hash,
     const uint8_t  * __restrict__ d_patterns,
     uint64_t patterns_len,
     uint32_t dop_required,
@@ -1467,19 +1785,61 @@ k_mldsa44_k4_bump_sweep(
 {
     if (__ldg(d_done) != 0) return;
 
-    constexpr uint32_t THREADS_PER_KEY = CANONICAL ? 8U : 16U;
-    constexpr uint32_t KEYS_PER_BLOCK  = 256U / THREADS_PER_KEY;
+    __shared__ MldsaK4Precomp sh;
 
-    __shared__ MldsaK4Precomp sh[KEYS_PER_BLOCK];
-
-    const uint32_t tid      = threadIdx.x;
-    const uint32_t grp      = tid / THREADS_PER_KEY;
-    const uint32_t grp_lane = tid % THREADS_PER_KEY;
-    const uint32_t key      = blockIdx.x * KEYS_PER_BLOCK + grp;
-
+    const uint32_t tid = threadIdx.x;
+    const uint32_t key = blockIdx.x;
     const uint32_t *pkh_ptr = d_pk_hash + (size_t)key * 8;
 
-    /* Lane 0 of each group computes rounds 0..10 and bump-invariant schedule constants */
+    if (tid == 0U) {
+        uint32_t h[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) h[i] = __ldg(pkh_ptr + i);
+        mldsa_k4_build_precomp(h, &sh);
+    }
+    __syncthreads();
+
+    for (uint32_t it = 0U; it < 2U; ++it) {
+        const uint32_t bump = 255U - (tid * 2U + it);
+        if (mldsa_k4_eval_bump<MULTI, PREFIX_FAST, DOPPLER, false>(
+                sh, bump, fma_one, pkh_ptr, d_host_seed, d_key_base, batch_offset,
+                key, d_patterns, patterns_len, dop_required, d_done, d_out)) {
+            break;
+        }
+    }
+
+    if (blockIdx.x == 0U && tid == 0U) {
+        atomicAdd(d_count, (unsigned long long)MLDSA44_BATCH_KEYS * 256ULL);
+    }
+}
+
+/* K4 Canonical-bump mode: 256 threads/block = 32 keys/block (8 threads/key,
+   sweeping bumps 255..248 which cover 99.61% of canonical bumps). */
+template <bool MULTI, bool PREFIX_FAST, bool DOPPLER>
+static __global__ void __launch_bounds__(256, 3)
+k_mldsa44_k4_canonical(
+    const uint8_t  * __restrict__ d_host_seed,
+    const uint64_t * __restrict__ d_key_base,
+    uint64_t batch_offset,
+    const uint32_t * __restrict__ d_pk_hash,
+    const uint8_t  * __restrict__ d_patterns,
+    uint64_t patterns_len,
+    uint32_t dop_required,
+    uint32_t fma_one,
+    int      * __restrict__ d_done,
+    unsigned long long * __restrict__ d_count,
+    uint8_t  * __restrict__ d_out)
+{
+    if (__ldg(d_done) != 0) return;
+
+    __shared__ MldsaK4Precomp sh[32];
+
+    const uint32_t tid      = threadIdx.x;
+    const uint32_t grp      = tid >> 3;
+    const uint32_t grp_lane = tid & 7U;
+    const uint32_t key      = blockIdx.x * 32U + grp;
+    const uint32_t *pkh_ptr = d_pk_hash + (size_t)key * 8;
+
     if (grp_lane == 0U) {
         uint32_t h[8];
         #pragma unroll
@@ -1488,217 +1848,13 @@ k_mldsa44_k4_bump_sweep(
     }
     __syncwarp();
 
-    /* Hoist group-uniform precomputed constants into registers */
-    const uint32_t p_sr0 = sh[grp].sr10[0], p_sr1 = sh[grp].sr10[1], p_sr2 = sh[grp].sr10[2];
-    const uint32_t p_sr3 = sh[grp].sr10[3], p_sr4 = sh[grp].sr10[4], p_sr5 = sh[grp].sr10[5];
-    const uint32_t p_r11_t1 = sh[grp].r11_t1_base, p_r11_t2 = sh[grp].r11_t2;
-    const uint32_t p_r12_hk = sh[grp].r12_h_k12, p_r13_hk = sh[grp].r13_h_k13, p_r14_hk = sh[grp].r14_h_k14;
-    const uint32_t p_w11_base = sh[grp].w11_base;
-    const uint32_t p_w16 = sh[grp].w16, p_w17 = sh[grp].w17, p_c18 = sh[grp].c18;
-    const uint32_t p_w19 = sh[grp].w19, p_c20 = sh[grp].c20, p_w21 = sh[grp].w21;
-    const uint32_t p_c22 = sh[grp].c22, p_w23 = sh[grp].w23;
-    const uint32_t p_c24 = sh[grp].c24, p_c25 = sh[grp].c25, p_c26 = sh[grp].c26;
-    const uint32_t p_c31 = sh[grp].c31, p_c32 = sh[grp].c32;
-    const uint32_t p_w16_k16 = sh[grp].w16_k16, p_w17_k17 = sh[grp].w17_k17;
-    const uint32_t p_w19_k19 = sh[grp].w19_k19, p_w21_k21 = sh[grp].w21_k21;
-    const uint32_t p_w23_k23 = sh[grp].w23_k23;
-
-    const uint32_t one = fma_one;
-    const uint32_t iters = CANONICAL ? 1U : 16U;
-
-    for (uint32_t it = 0U; it < iters; ++it) {
-        const uint32_t bump = CANONICAL
-            ? (255U - grp_lane)
-            : (255U - (grp_lane * 16U + it));
-
-        const uint32_t w11 = p_w11_base | (bump << 16);
-
-        /* Rounds 0..11 completed in 3 adds! */
-        uint32_t t1_r11 = MLDSA_ADD_FMA(p_r11_t1, w11, one);
-        uint32_t a = MLDSA_ADD_FMA(p_r11_t2, t1_r11, one);
-        uint32_t b = p_sr0, c = p_sr1, d = p_sr2;
-        uint32_t e = MLDSA_ADD_FMA(p_sr3, t1_r11, one);
-        uint32_t f = p_sr4, g = p_sr5, h;
-
-        /* Round 12 (W[12] = 0, h+K[12] = p_r12_hk) */
-        {
-            uint32_t _t1 = MLDSA_ADD_FMA(p_r12_hk, CH(e, f, g), one);
-            _t1 = MLDSA_ADD_FMA(_t1, EP1(e), one);
-            uint32_t _t2 = MLDSA_ADD_FMA(EP0(a), MAJ(a, b, c), one);
-            h = g; g = f; f = e;
-            e = MLDSA_ADD_FMA(d, _t1, one);
-            d = c; c = b; b = a;
-            a = MLDSA_ADD_FMA(_t1, _t2, one);
-        }
-        /* Round 13 (W[13] = 0, h+K[13] = p_r13_hk) */
-        {
-            uint32_t _t1 = MLDSA_ADD_FMA(p_r13_hk, CH(e, f, g), one);
-            _t1 = MLDSA_ADD_FMA(_t1, EP1(e), one);
-            uint32_t _t2 = MLDSA_ADD_FMA(EP0(a), MAJ(a, b, c), one);
-            h = g; g = f; f = e;
-            e = MLDSA_ADD_FMA(d, _t1, one);
-            d = c; c = b; b = a;
-            a = MLDSA_ADD_FMA(_t1, _t2, one);
-        }
-        /* Round 14 (W[14] = 0, h+K[14] = p_r14_hk) */
-        {
-            uint32_t _t1 = MLDSA_ADD_FMA(p_r14_hk, CH(e, f, g), one);
-            _t1 = MLDSA_ADD_FMA(_t1, EP1(e), one);
-            uint32_t _t2 = MLDSA_ADD_FMA(EP0(a), MAJ(a, b, c), one);
-            h = g; g = f; f = e;
-            e = MLDSA_ADD_FMA(d, _t1, one);
-            d = c; c = b; b = a;
-            a = MLDSA_ADD_FMA(_t1, _t2, one);
-        }
-        /* Round 15 (W[15] = 0, K[15] = 0xc19bf174U) */
-        MLDSA_SHA_R_WK_FMA(0xc19bf174U, one);
-
-        /* Rolling message schedule W[0..15] populated with W[16..31] */
-        uint32_t W[16];
-        W[0] = p_w16;
-        MLDSA_SHA_R_WK_FMA(p_w16_k16, one); /* r16 */
-
-        W[1] = p_w17;
-        MLDSA_SHA_R_WK_FMA(p_w17_k17, one); /* r17 */
-
-        uint32_t w18 = MLDSA_ADD_FMA(p_c18, w11, one); W[2] = w18;
-        MLDSA_SHA_R_FMA(0x0fc19dc6U, w18, one); /* r18 */
-
-        W[3] = p_w19;
-        MLDSA_SHA_R_WK_FMA(p_w19_k19, one); /* r19 */
-
-        uint32_t w20 = MLDSA_ADD_FMA(SIG1(w18), p_c20, one); W[4] = w20;
-        MLDSA_SHA_R_FMA(0x2de92c6fU, w20, one); /* r20 */
-
-        W[5] = p_w21;
-        MLDSA_SHA_R_WK_FMA(p_w21_k21, one); /* r21 */
-
-        uint32_t w22 = MLDSA_ADD_FMA(SIG1(w20), p_c22, one); W[6] = w22;
-        MLDSA_SHA_R_FMA(0x5cb0a9dcU, w22, one); /* r22 */
-
-        W[7] = p_w23;
-        MLDSA_SHA_R_WK_FMA(p_w23_k23, one); /* r23 */
-
-        uint32_t w24 = MLDSA_ADD_FMA(SIG1(w22), p_c24, one); W[8] = w24;
-        MLDSA_SHA_R_FMA(0x983e5152U, w24, one); /* r24 */
-
-        uint32_t w25 = MLDSA_ADD_FMA(w18, p_c25, one); W[9] = w25;
-        MLDSA_SHA_R_FMA(0xa831c66dU, w25, one); /* r25 */
-
-        uint32_t w26 = MLDSA_ADD_FMA(MLDSA_ADD_FMA(SIG1(w24), SIG0(w11), one), p_c26, one); W[10] = w26;
-        MLDSA_SHA_R_FMA(0xb00327c8U, w26, one); /* r26 */
-
-        uint32_t w27 = MLDSA_ADD_FMA(MLDSA_ADD_FMA(SIG1(w25), w20, one), w11, one); W[11] = w27;
-        MLDSA_SHA_R_FMA(0xbf597fc7U, w27, one); /* r27 */
-
-        uint32_t w28 = MLDSA_ADD_FMA(SIG1(w26), p_w21, one); W[12] = w28;
-        MLDSA_SHA_R_FMA(0xc6e00bf3U, w28, one); /* r28 */
-
-        uint32_t w29 = MLDSA_ADD_FMA(SIG1(w27), w22, one); W[13] = w29;
-        MLDSA_SHA_R_FMA(0xd5a79147U, w29, one); /* r29 */
-
-        uint32_t w30 = MLDSA_ADD_FMA(SIG1(w28), p_w23, one); W[14] = w30;
-        MLDSA_SHA_R_FMA(0x06ca6351U, w30, one); /* r30 */
-
-        uint32_t w31 = MLDSA_ADD_FMA(MLDSA_ADD_FMA(SIG1(w29), w24, one), p_c31, one); W[15] = w31;
-        MLDSA_SHA_R_FMA(0x14292967U, w31, one); /* r31 */
-
-        /* r32 uses hoisted c32 = SIG0(w17) + w16 */
-        {
-            uint32_t _w32 = MLDSA_ADD_FMA(MLDSA_ADD_FMA(SIG1(w30), w25, one), p_c32, one);
-            W[0] = _w32;
-            MLDSA_SHA_R_FMA(0x27b70a85U, _w32, one);
-        }
-
-        /* Block-0 rounds 33..63 */
-        MLDSA_SHA_R_ROLL_FMA(0x2e1b2138U, 33, one);
-        MLDSA_SHA_R_ROLL_FMA(0x4d2c6dfcU, 34, one); MLDSA_SHA_R_ROLL_FMA(0x53380d13U, 35, one);
-        MLDSA_SHA_R_ROLL_FMA(0x650a7354U, 36, one); MLDSA_SHA_R_ROLL_FMA(0x766a0abbU, 37, one);
-        MLDSA_SHA_R_ROLL_FMA(0x81c2c92eU, 38, one); MLDSA_SHA_R_ROLL_FMA(0x92722c85U, 39, one);
-        MLDSA_SHA_R_ROLL_FMA(0xa2bfe8a1U, 40, one); MLDSA_SHA_R_ROLL_FMA(0xa81a664bU, 41, one);
-        MLDSA_SHA_R_ROLL_FMA(0xc24b8b70U, 42, one); MLDSA_SHA_R_ROLL_FMA(0xc76c51a3U, 43, one);
-        MLDSA_SHA_R_ROLL_FMA(0xd192e819U, 44, one); MLDSA_SHA_R_ROLL_FMA(0xd6990624U, 45, one);
-        MLDSA_SHA_R_ROLL_FMA(0xf40e3585U, 46, one); MLDSA_SHA_R_ROLL_FMA(0x106aa070U, 47, one);
-        MLDSA_SHA_R_ROLL_FMA(0x19a4c116U, 48, one); MLDSA_SHA_R_ROLL_FMA(0x1e376c08U, 49, one);
-        MLDSA_SHA_R_ROLL_FMA(0x2748774cU, 50, one); MLDSA_SHA_R_ROLL_FMA(0x34b0bcb5U, 51, one);
-        MLDSA_SHA_R_ROLL_FMA(0x391c0cb3U, 52, one); MLDSA_SHA_R_ROLL_FMA(0x4ed8aa4aU, 53, one);
-        MLDSA_SHA_R_ROLL_FMA(0x5b9cca4fU, 54, one); MLDSA_SHA_R_ROLL_FMA(0x682e6ff3U, 55, one);
-        MLDSA_SHA_R_ROLL_FMA(0x748f82eeU, 56, one); MLDSA_SHA_R_ROLL_FMA(0x78a5636fU, 57, one);
-        MLDSA_SHA_R_ROLL_FMA(0x84c87814U, 58, one); MLDSA_SHA_R_ROLL_FMA(0x8cc70208U, 59, one);
-        MLDSA_SHA_R_ROLL_FMA(0x90befffaU, 60, one); MLDSA_SHA_R_ROLL_FMA(0xa4506cebU, 61, one);
-        MLDSA_SHA_R_ROLL_FMA(0xbef9a3f7U, 62, one); MLDSA_SHA_R_ROLL_FMA(0xc67178f2U, 63, one);
-
-        uint32_t s0 = MLDSA_ADD_FMA(a, 0x6a09e667U, one);
-        uint32_t s1 = MLDSA_ADD_FMA(b, 0xbb67ae85U, one);
-        uint32_t s2 = MLDSA_ADD_FMA(c, 0x3c6ef372U, one);
-        uint32_t s3 = MLDSA_ADD_FMA(d, 0xa54ff53aU, one);
-        uint32_t s4 = MLDSA_ADD_FMA(e, 0x510e527fU, one);
-        uint32_t s5 = MLDSA_ADD_FMA(f, 0x9b05688cU, one);
-        uint32_t s6 = MLDSA_ADD_FMA(g, 0x1f83d9abU, one);
-        uint32_t s7 = MLDSA_ADD_FMA(h, 0x5be0cd19U, one);
-
-        /* Block 1: 100% precomputed W1[r] + K[r] in __constant__ memory */
-        a = s0; b = s1; c = s2; d = s3;
-        e = s4; f = s5; g = s6; h = s7;
-
-        #pragma unroll
-        for (int r = 0; r < 63; ++r) {
-            MLDSA_SHA_R_WK_FMA(d_mldsa_w1_k[r], one);
-        }
-
-        bool maybe;
-        if (!DOPPLER && PREFIX_FAST) {
-            uint32_t t1 = MLDSA_ADD_FMA(h, d_mldsa_w1_k[63], one);
-            t1 = MLDSA_ADD_FMA(t1, CH(e, f, g), one);
-            t1 = MLDSA_ADD_FMA(t1, EP1(e), one);
-            uint32_t t2 = MLDSA_ADD_FMA(EP0(a), MAJ(a, b, c), one);
-            uint32_t o0 = MLDSA_ADD_FMA(s0, MLDSA_ADD_FMA(t1, t2, one), one);
-            maybe = vanity_ff_check_prefix32(o0);
-        } else {
-            MLDSA_SHA_R_WK_FMA(d_mldsa_w1_k[63], one);
-            uint32_t dig[8] = {
-                MLDSA_ADD_FMA(s0, a, one), MLDSA_ADD_FMA(s1, b, one),
-                MLDSA_ADD_FMA(s2, c, one), MLDSA_ADD_FMA(s3, d, one),
-                MLDSA_ADD_FMA(s4, e, one), MLDSA_ADD_FMA(s5, f, one),
-                MLDSA_ADD_FMA(s6, g, one), MLDSA_ADD_FMA(s7, h, one)
-            };
-            if (DOPPLER) {
-                maybe = (mldsa_doppler_count_be(dig) >= dop_required);
-            } else {
-                maybe = vanity_ff_maybe_match(dig);
-            }
-        }
-
-        if (__builtin_expect(maybe, 0)) {
-            const uint8_t *prefix = d_patterns;
-            ulong prefix_len = 0UL;
-            const uint8_t *suffix = d_patterns;
-            ulong suffix_len = 0UL;
-            if (!DOPPLER && !MULTI && patterns_len >= 4ULL) {
-                uint32_t n_pat = 0U;
-                memcpy(&n_pat, d_patterns, 4);
-                if (n_pat == 1U) {
-                    prefix_len = d_patterns[6];
-                    prefix = d_patterns + 7;
-                    suffix_len = d_patterns[7 + prefix_len];
-                    suffix = d_patterns + 8 + prefix_len;
-                }
-            }
-            uint64_t gkey_idx = *d_key_base + batch_offset + (uint64_t)key;
-            if (mldsa_k4_cold_verify<MULTI, DOPPLER, CANONICAL>(
-                    pkh_ptr, bump, d_host_seed, gkey_idx,
-                    prefix, prefix_len, suffix, suffix_len,
-                    dop_required, d_done, d_out)) {
-                break;
-            }
-        }
-    }
+    const uint32_t bump = 255U - grp_lane;
+    mldsa_k4_eval_bump<MULTI, PREFIX_FAST, DOPPLER, true>(
+        sh[grp], bump, fma_one, pkh_ptr, d_host_seed, d_key_base, batch_offset,
+        key, d_patterns, patterns_len, dop_required, d_done, d_out);
 
     if (blockIdx.x == 0U && tid == 0U) {
-        const unsigned long long addrs = CANONICAL
-            ? (unsigned long long)MLDSA44_BATCH_KEYS
-            : (unsigned long long)MLDSA44_BATCH_KEYS * 256ULL;
-        atomicAdd(d_count, addrs);
+        atomicAdd(d_count, (unsigned long long)MLDSA44_BATCH_KEYS);
     }
 }
 
@@ -1739,7 +1895,8 @@ typedef struct {
     uint8_t  *d_out;         /* 40 B: xi[32] || bump[1] || pad[7] */
 
     uint64_t *d_rho;         /* B * 32 B */
-    int32_t  *d_s1_hat;      /* B * 4096 B */
+    uint64_t *d_rhop;        /* B * 64 B */
+    int32_t  *d_s1_hat;      /* B * 4096 B ([B/8][4][256][8]) */
     uint32_t *d_s2_packed;   /* B * 512 B */
     uint32_t *d_pk_t1_be;    /* B * 1280 B (replaces 4096 B d_t_hat!) */
     uint32_t *d_pk_hash;     /* B * 32 B */
@@ -1778,38 +1935,41 @@ static void mldsa44_check_cuda(cudaError_t err, const char *who, int dev)
 static void mldsa44_enqueue_k4(GpuMldsa44Ctx *ctx, uint64_t batch_offset, cudaStream_t stream)
 {
     const uint32_t fma_one = 1U;
-    const int blocks = ctx->canonical
-        ? (MLDSA44_BATCH_KEYS / 32)
-        : (MLDSA44_BATCH_KEYS / 16);
-    const int threads = 256;
 
-    #define LAUNCH_K4(M, PF, D, C) \
-        k_mldsa44_k4_bump_sweep<M, PF, D, C><<<blocks, threads, 0, stream>>>( \
+    #define LAUNCH_K4_ANY(M, PF, D) \
+        k_mldsa44_k4_any<M, PF, D><<<MLDSA44_BATCH_KEYS, 128, 0, stream>>>( \
+            ctx->d_host_seed, ctx->d_key_base, batch_offset, ctx->d_pk_hash, \
+            ctx->d_patterns, ctx->patterns_len, ctx->dop_required, fma_one, \
+            ctx->d_done, ctx->d_count, ctx->d_out)
+
+    #define LAUNCH_K4_CAN(M, PF, D) \
+        k_mldsa44_k4_canonical<M, PF, D><<<MLDSA44_BATCH_KEYS / 32, 256, 0, stream>>>( \
             ctx->d_host_seed, ctx->d_key_base, batch_offset, ctx->d_pk_hash, \
             ctx->d_patterns, ctx->patterns_len, ctx->dop_required, fma_one, \
             ctx->d_done, ctx->d_count, ctx->d_out)
 
     if (ctx->doppler) {
-        if (ctx->canonical) { LAUNCH_K4(false, false, true, true); }
-        else                { LAUNCH_K4(false, false, true, false); }
+        if (ctx->canonical) { LAUNCH_K4_CAN(false, false, true); }
+        else                { LAUNCH_K4_ANY(false, false, true); }
     } else if (ctx->multi) {
         if (ctx->prefix_fast) {
-            if (ctx->canonical) { LAUNCH_K4(true, true, false, true); }
-            else                { LAUNCH_K4(true, true, false, false); }
+            if (ctx->canonical) { LAUNCH_K4_CAN(true, true, false); }
+            else                { LAUNCH_K4_ANY(true, true, false); }
         } else {
-            if (ctx->canonical) { LAUNCH_K4(true, false, false, true); }
-            else                { LAUNCH_K4(true, false, false, false); }
+            if (ctx->canonical) { LAUNCH_K4_CAN(true, false, false); }
+            else                { LAUNCH_K4_ANY(true, false, false); }
         }
     } else {
         if (ctx->prefix_fast) {
-            if (ctx->canonical) { LAUNCH_K4(false, true, false, true); }
-            else                { LAUNCH_K4(false, true, false, false); }
+            if (ctx->canonical) { LAUNCH_K4_CAN(false, true, false); }
+            else                { LAUNCH_K4_ANY(false, true, false); }
         } else {
-            if (ctx->canonical) { LAUNCH_K4(false, false, false, true); }
-            else                { LAUNCH_K4(false, false, false, false); }
+            if (ctx->canonical) { LAUNCH_K4_CAN(false, false, false); }
+            else                { LAUNCH_K4_ANY(false, false, false); }
         }
     }
-    #undef LAUNCH_K4
+    #undef LAUNCH_K4_ANY
+    #undef LAUNCH_K4_CAN
 }
 
 static void mldsa44_build_chunk_graph(GpuMldsa44Ctx *ctx)
@@ -1823,14 +1983,17 @@ static void mldsa44_build_chunk_graph(GpuMldsa44Ctx *ctx)
     for (int b = 0; b < MLDSA44_CHUNK_BATCHES; ++b) {
         uint64_t boff = (uint64_t)b * (uint64_t)MLDSA44_BATCH_KEYS;
 
-        k_mldsa44_k1_expand_s_ntt<<<MLDSA44_BATCH_KEYS / 32, 256, 0, ctx->stream>>>(
+        k_mldsa44_k0_seed_expand<<<MLDSA44_BATCH_KEYS / 128, 128, 0, ctx->stream>>>(
             ctx->d_host_seed, ctx->d_key_base, boff, ctx->d_done,
-            ctx->d_rho, ctx->d_s1_hat, ctx->d_s2_packed);
+            ctx->d_rho, ctx->d_rhop);
+
+        k_mldsa44_k1_expand_s_ntt<<<MLDSA44_BATCH_KEYS / 32, 256, 0, ctx->stream>>>(
+            ctx->d_done, ctx->d_rhop, ctx->d_s1_hat, ctx->d_s2_packed);
 
         k_mldsa44_k2_expand_a_mac<<<MLDSA44_BATCH_KEYS / 8, 128, 0, ctx->stream>>>(
             ctx->d_done, ctx->d_rho, ctx->d_s1_hat, ctx->d_s2_packed, ctx->d_pk_t1_be);
 
-        k_mldsa44_k3_intt_pkhash<<<MLDSA44_BATCH_KEYS / 64, 64, 0, ctx->stream>>>(
+        k_mldsa44_k3_intt_pkhash<<<MLDSA44_BATCH_KEYS / 32, 32, 0, ctx->stream>>>(
             ctx->d_done, ctx->d_rho, ctx->d_pk_t1_be, ctx->d_pk_hash, fma_one);
 
         mldsa44_enqueue_k4(ctx, boff, ctx->stream);
@@ -1923,6 +2086,7 @@ static GpuMldsa44Ctx* mldsa44_init_common(
 
     const size_t B = (size_t)MLDSA44_BATCH_KEYS;
     mldsa44_check_cuda(cudaMalloc((void **)&ctx->d_rho,       B * 4 * sizeof(uint64_t)),     "mldsa44_init:rho", id);
+    mldsa44_check_cuda(cudaMalloc((void **)&ctx->d_rhop,      B * 8 * sizeof(uint64_t)),     "mldsa44_init:rhop", id);
     mldsa44_check_cuda(cudaMalloc((void **)&ctx->d_s1_hat,    B * 4 * 256 * sizeof(int32_t)),"mldsa44_init:s1", id);
     mldsa44_check_cuda(cudaMalloc((void **)&ctx->d_s2_packed, B * 4 * 32 * sizeof(uint32_t)),"mldsa44_init:s2", id);
     mldsa44_check_cuda(cudaMalloc((void **)&ctx->d_pk_t1_be,  B * 320 * sizeof(uint32_t)),   "mldsa44_init:t1", id);
@@ -2021,6 +2185,7 @@ static void mldsa44_destroy_common(GpuMldsa44Ctx *ctx)
     cudaFree(ctx->d_pk_t1_be);
     cudaFree(ctx->d_s2_packed);
     cudaFree(ctx->d_s1_hat);
+    cudaFree(ctx->d_rhop);
     cudaFree(ctx->d_rho);
     cudaFree(ctx->d_out);
     cudaFree(ctx->d_count);
@@ -2098,6 +2263,14 @@ extern "C" void gpu_mldsa44_doppler_destroy(void *opaque)
 /* ─── Optional standalone test hooks (only compiled with -DMLDSA44_TESTING) ─ */
 #ifdef MLDSA44_TESTING
 
+static __device__ __forceinline__ int8_t mldsa_coeff_from_nibble(uint32_t t)
+{
+    /* Assumes t < 15: returns 2 - (t % 5) in [-2, 2]. */
+    return (int8_t)((t >= 10U) ? (12 - (int32_t)t)
+                  : ((t >= 5U) ? (7 - (int32_t)t)
+                               : (2 - (int32_t)t)));
+}
+
 static __global__ void k_test_kat_k1(
     const uint8_t *d_seeds, /* 32 * 32 B */
     uint64_t *d_rho, int32_t *d_s1_hat, uint32_t *d_s2_packed)
@@ -2172,10 +2345,14 @@ static __global__ void k_test_kat_k1(
     const uint32_t warp_id = tid >> 5;
     const uint32_t lane    = tid & 31U;
     for (uint32_t p = warp_id; p < 128U; p += 8U) {
+        const uint32_t lk = p >> 2;
+        const uint32_t j_idx = p & 3U;
         int32_t a[8];
-        for (int r = 0; r < 8; ++r) a[r] = (int32_t)sh_s1[p][r * 32U + lane];
+        for (int r = 0; r < 8; ++r) a[r] = (int32_t)sh_s1[p][lane * 8U + r];
         mldsa_warp_ntt(a, lane);
-        for (int r = 0; r < 8; ++r) d_s1_hat[p * 256U + r * 32U + lane] = a[r];
+        int4 *dst4 = reinterpret_cast<int4 *>(d_s1_hat + ((size_t)lk * 4 + j_idx) * 256);
+        dst4[lane * 2U + 0U] = make_int4(a[0], a[1], a[2], a[3]);
+        dst4[lane * 2U + 1U] = make_int4(a[4], a[5], a[6], a[7]);
     }
 }
 
@@ -2285,15 +2462,17 @@ extern "C" void mldsa44_test_stage_timings(
     double s1 = 0, sm = 0, s2 = 0, s3 = 0, s4 = 0;
     for (int it = -5; it < iters; ++it) {
         cudaEventRecord(e0, ctx->stream);
-        k_mldsa44_k1_expand_s_ntt<<<MLDSA44_BATCH_KEYS / 32, 256, 0, ctx->stream>>>(
+        k_mldsa44_k0_seed_expand<<<MLDSA44_BATCH_KEYS / 128, 128, 0, ctx->stream>>>(
             ctx->d_host_seed, ctx->d_key_base, (uint64_t)(it + 5) * MLDSA44_BATCH_KEYS,
-            ctx->d_done, ctx->d_rho, ctx->d_s1_hat, ctx->d_s2_packed);
+            ctx->d_done, ctx->d_rho, ctx->d_rhop);
         cudaEventRecord(e1, ctx->stream);
+        k_mldsa44_k1_expand_s_ntt<<<MLDSA44_BATCH_KEYS / 32, 256, 0, ctx->stream>>>(
+            ctx->d_done, ctx->d_rhop, ctx->d_s1_hat, ctx->d_s2_packed);
         cudaEventRecord(e2, ctx->stream);
         k_mldsa44_k2_expand_a_mac<<<MLDSA44_BATCH_KEYS / 8, 128, 0, ctx->stream>>>(
             ctx->d_done, ctx->d_rho, ctx->d_s1_hat, ctx->d_s2_packed, ctx->d_pk_t1_be);
         cudaEventRecord(e3, ctx->stream);
-        k_mldsa44_k3_intt_pkhash<<<MLDSA44_BATCH_KEYS / 64, 64, 0, ctx->stream>>>(
+        k_mldsa44_k3_intt_pkhash<<<MLDSA44_BATCH_KEYS / 32, 32, 0, ctx->stream>>>(
             ctx->d_done, ctx->d_rho, ctx->d_pk_t1_be, ctx->d_pk_hash, 1U);
         cudaEventRecord(e4, ctx->stream);
         mldsa44_enqueue_k4(ctx, (uint64_t)(it + 5) * MLDSA44_BATCH_KEYS, ctx->stream);

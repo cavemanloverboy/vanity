@@ -724,7 +724,28 @@ unsafe fn rej_uniform_partial_avx2(
     ctr
 }
 
-/// Fast `rej_eta2` on `buf[start..end]`.
+/// Branchless `rej_eta2` on the first 127 bytes (254 nibbles) of squeeze 1:
+/// since `ctr` starts at 0 and advances by at most 2 per byte, `ctr <= 254 < 256`
+/// is guaranteed on every write — zero branches and zero branch mispredictions!
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn rej_eta2_first127_branchless(out: &mut [i32; 256], buf: &[u8; 144]) -> usize {
+    let mut ctr = 0usize;
+    let mut i = 0usize;
+    while i < 127 {
+        let b = *buf.get_unchecked(i);
+        let t0 = (b & 0x0F) as usize;
+        let t1 = (b >> 4) as usize;
+        *out.get_unchecked_mut(ctr) = *ETA2_LUT.get_unchecked(t0);
+        ctr += (t0 < 15) as usize;
+        *out.get_unchecked_mut(ctr) = *ETA2_LUT.get_unchecked(t1);
+        ctr += (t1 < 15) as usize;
+        i += 1;
+    }
+    ctr
+}
+
+/// Fast `rej_eta2` on `buf[start..end]` (tail after byte 127 and squeeze 2+).
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn rej_eta2_slice(out: &mut [i32; 256], mut ctr: usize, buf: &[u8]) -> usize {
@@ -772,11 +793,12 @@ unsafe fn expand_s_4_avx2(rhop: &[u8; 64], nonce_base: u64, polys: &mut [[i32; 2
     let mut bufs = [[0u8; 144]; 4];
     let mut ctrs = [0usize; 4];
 
-    // Squeeze 1: always need all 136 bytes per lane
+    // Squeeze 1: branchless on first 127 bytes (<= 254 nibbles), then 9-byte tail.
     keccak_f1600_x4(&mut st);
     extract_shake256_x4(&st, &mut bufs);
     for l in 0..4 {
-        ctrs[l] = rej_eta2_slice(&mut polys[l], 0, &bufs[l][..136]);
+        let c0 = rej_eta2_first127_branchless(&mut polys[l], &bufs[l]);
+        ctrs[l] = rej_eta2_slice(&mut polys[l], c0, &bufs[l][127..136]);
     }
 
     // Squeeze 2+: almost always only first 32 bytes (64 nibbles) are needed!
@@ -1490,7 +1512,7 @@ unsafe fn shani_store_digest(abef: __m128i, cdgh: __m128i, out: &mut [u8; 32]) {
 }
 
 /// 2-way interleaved SHA-NI compression of two 21-block padded public keys (1,344 bytes each).
-/// Hides Zen 2's 4-cycle `sha256rnds2` latency across two independent keys.
+/// Fits cleanly in 12 XMM registers (zero spills) while hiding Zen 2's `sha256rnds2` latency.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,sha,ssse3,sse4.1")]
 unsafe fn sha256_pk_2x_shani(pk0: &[u8; 1344], pk1: &[u8; 1344]) -> ([u8; 32], [u8; 32]) {
