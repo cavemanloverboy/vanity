@@ -89,10 +89,10 @@ pub struct GrindArgs {
     #[clap(flatten)]
     pub spec: PatternArgs,
 
-    /// Number of gpus to use for mining
-    #[clap(long, default_value_t = 1)]
+    /// Number of gpus to use for mining (defaults to all detected GPUs)
+    #[clap(long)]
     #[cfg(feature = "gpu")]
-    pub num_gpus: u32,
+    pub num_gpus: Option<u32>,
 
     /// Number of cpu threads to use for mining
     #[clap(long, default_value_t = 0)]
@@ -113,10 +113,10 @@ pub struct GrindKeypairArgs {
     #[clap(flatten)]
     pub spec: PatternArgs,
 
-    /// Number of gpus to use for mining
-    #[clap(long, default_value_t = 1)]
+    /// Number of gpus to use for mining (defaults to all detected GPUs)
+    #[clap(long)]
     #[cfg(feature = "gpu")]
-    pub num_gpus: u32,
+    pub num_gpus: Option<u32>,
 
     /// Number of cpu threads to use for mining
     #[clap(long, default_value_t = 0)]
@@ -139,10 +139,10 @@ pub struct DopplerArgs {
     #[clap(long, default_value_t = 1)]
     pub segments: u8,
 
-    /// Number of gpus to use for mining
-    #[clap(long, default_value_t = 1)]
+    /// Number of gpus to use for mining (defaults to all detected GPUs)
+    #[clap(long)]
     #[cfg(feature = "gpu")]
-    pub num_gpus: u32,
+    pub num_gpus: Option<u32>,
 
     /// Number of cpu threads to use for mining
     #[clap(long, default_value_t = 0)]
@@ -1084,13 +1084,15 @@ pub fn deploy_with_max_program_len_with_seed(
 
 fn grind(mut args: GrindArgs) {
     maybe_update_num_cpus(&mut args.num_cpus);
+    #[cfg(feature = "gpu")]
+    let num_gpus = resolve_num_gpus(args.num_gpus);
     let spec = resolve_spec(&args.spec);
     let (target_count, max_count) =
         resolve_counts(args.count, args.max_count);
     start_grind(spec.patterns.len());
     let live = spec.live_targets(target_count, max_count);
     #[cfg(feature = "gpu")]
-    eprintln!("using {} cpus, {} gpus", args.num_cpus, args.num_gpus);
+    eprintln!("using {} cpus, {} gpus", args.num_cpus, num_gpus);
     #[cfg(not(feature = "gpu"))]
     eprintln!("using {} cpus", args.num_cpus);
     eprintln!("{}", targets_header(target_count, max_count));
@@ -1099,14 +1101,14 @@ fn grind(mut args: GrindArgs) {
     let spec = Arc::new(spec);
 
     #[cfg(feature = "gpu")]
-    let gpu_thread = if args.num_gpus > 0 {
+    let gpu_thread = if num_gpus > 0 {
         let base = args.base;
         let owner = args.owner;
         let pairs = spec.pairs();
         let blob =
             fast::MatchTargets::new(&pairs, spec.case_insensitive)
                 .gpu_blob();
-        let contexts = init_gpu_devices(args.num_gpus, |id| unsafe {
+        let contexts = init_gpu_devices(num_gpus, |id| unsafe {
             gpu_grind_init(
                 id as i32,
                 base.as_ref().as_ptr(),
@@ -1258,6 +1260,8 @@ fn grind(mut args: GrindArgs) {
 fn grind_keypair(mut args: GrindKeypairArgs) {
     check_write_permissions();
     maybe_update_num_cpus(&mut args.num_cpus);
+    #[cfg(feature = "gpu")]
+    let num_gpus = resolve_num_gpus(args.num_gpus);
     let spec = resolve_spec(&args.spec);
     let (target_count, max_count) =
         resolve_counts(args.count, args.max_count);
@@ -1267,7 +1271,7 @@ fn grind_keypair(mut args: GrindKeypairArgs) {
     eprintln!(
         "using {} cpus, {} gpus (cpu backend: {})",
         args.num_cpus,
-        args.num_gpus,
+        num_gpus,
         fast::backend_name()
     );
     #[cfg(not(feature = "gpu"))]
@@ -1288,9 +1292,9 @@ fn grind_keypair(mut args: GrindKeypairArgs) {
     let _ = spec;
 
     #[cfg(feature = "gpu")]
-    let gpu_thread = if args.num_gpus > 0 {
+    let gpu_thread = if num_gpus > 0 {
         let blob = match_targets.gpu_blob();
-        let contexts = init_gpu_devices(args.num_gpus, |id| unsafe {
+        let contexts = init_gpu_devices(num_gpus, |id| unsafe {
             gpu_keypair_init(
                 id as i32,
                 blob.as_ptr(),
@@ -1397,6 +1401,8 @@ fn grind_keypair(mut args: GrindKeypairArgs) {
 fn grind_doppler(mut args: DopplerArgs) {
     check_write_permissions();
     maybe_update_num_cpus(&mut args.num_cpus);
+    #[cfg(feature = "gpu")]
+    let num_gpus = resolve_num_gpus(args.num_gpus);
     assert!(
         (1..=4).contains(&args.segments),
         "--segments must be between 1 and 4"
@@ -1412,7 +1418,7 @@ fn grind_doppler(mut args: DopplerArgs) {
     };
 
     #[cfg(feature = "gpu")]
-    eprintln!("using {} cpus, {} gpus", args.num_cpus, args.num_gpus);
+    eprintln!("using {} cpus, {} gpus", args.num_cpus, num_gpus);
     #[cfg(not(feature = "gpu"))]
     eprintln!("using {} cpus", args.num_cpus);
     eprintln!(
@@ -1425,9 +1431,9 @@ fn grind_doppler(mut args: DopplerArgs) {
     let shutdown = Arc::new(AtomicBool::new(false));
 
     #[cfg(feature = "gpu")]
-    let gpu_thread = if args.num_gpus > 0 {
+    let gpu_thread = if num_gpus > 0 {
         let segments = args.segments as u32;
-        let contexts = init_gpu_devices(args.num_gpus, |id| unsafe {
+        let contexts = init_gpu_devices(num_gpus, |id| unsafe {
             gpu_doppler_init(id as i32, segments)
         });
         Some(
@@ -1774,6 +1780,8 @@ fn bs58_ci_matches(
 
 #[cfg(feature = "gpu")]
 extern "C" {
+    pub fn gpu_device_count() -> i32;
+
     pub fn gpu_grind_init(
         id: i32,
         base: *const u8,
@@ -1842,6 +1850,14 @@ fn maybe_update_num_cpus(num_cpus: &mut u32) {
     if *num_cpus == 0 {
         *num_cpus = rayon::current_num_threads() as u32;
     }
+}
+
+#[cfg(feature = "gpu")]
+fn resolve_num_gpus(num_gpus: Option<u32>) -> u32 {
+    num_gpus.unwrap_or_else(|| {
+        let count = unsafe { gpu_device_count() };
+        count.max(0) as u32
+    })
 }
 
 #[cfg(test)]

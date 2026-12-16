@@ -199,7 +199,7 @@ doppler: 1/4 sign-extendable segment(s)
 | Flag | Applies to | Default | Meaning |
 | --- | --- | --- | --- |
 | `--num-cpus <N>` | all | `0` (= all logical cores) | CPU mining threads |
-| `--num-gpus <N>` | all (GPU builds only) | `1` | GPUs to mine on |
+| `--num-gpus <N>` | all (GPU builds only) | all detected | GPUs to mine on |
 | `--count <N>` | `grind`, `grind-keypair` | `1` | stop once **every** `--pattern` has N matches |
 | `--max-count <N>` | `grind`, `grind-keypair` | `--count` | keep saving each `--pattern` up to N while waiting; then drop that kind from the search |
 | `--count <N>` | `grind-doppler` | `1` | stop after N matching keypairs |

@@ -8,6 +8,9 @@ extern int num_gpus;
 extern int max_threads_per_mp;
 extern unsigned long long int target_cycles;
 
+// Returns the number of available CUDA GPUs (0 if none or on error)
+extern "C" int gpu_device_count(void);
+
 // Initializes gpu parameters
 extern "C" void gpu_init(int id);
 

@@ -18,6 +18,17 @@ int gcd(int a, int b)
     return (a == 0) ? b : gcd(b % a, a);
 }
 
+extern "C" int gpu_device_count(void)
+{
+    int count = 0;
+    cudaError_t err = cudaGetDeviceCount(&count);
+    if (err != cudaSuccess || count < 0)
+    {
+        return 0;
+    }
+    return count;
+}
+
 // Initializes gpu parameters. Initializes local variables on the host.
 // If using multiple (heterogeneous) gpus, this will overwrite device parameters!
 extern "C" void gpu_init(int id)

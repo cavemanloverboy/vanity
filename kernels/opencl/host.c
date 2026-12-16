@@ -105,6 +105,27 @@ static int pick_device(int want, cl_device_type type,
     return 0;
 }
 
+static int count_devices(cl_device_type type) {
+    cl_uint nplat = 0;
+    if (clGetPlatformIDs(0, NULL, &nplat) != CL_SUCCESS || nplat == 0) return 0;
+    cl_platform_id plats[32];
+    if (nplat > 32) nplat = 32;
+    if (clGetPlatformIDs(nplat, plats, NULL) != CL_SUCCESS) return 0;
+
+    int total = 0;
+    for (cl_uint p = 0; p < nplat; p++) {
+        cl_uint nd = 0;
+        if (clGetDeviceIDs(plats[p], type, 0, NULL, &nd) != CL_SUCCESS || nd == 0) continue;
+        if (nd > 32) nd = 32;
+        total += (int)nd;
+    }
+    return total;
+}
+
+int gpu_device_count(void) {
+    return count_devices(CL_DEVICE_TYPE_GPU);
+}
+
 static cl_device_id select_device(int id, cl_platform_id *plat) {
     cl_device_id dev;
     if (pick_device(id, CL_DEVICE_TYPE_GPU, plat, &dev)) return dev;

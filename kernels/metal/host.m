@@ -132,6 +132,14 @@ static void build_table(id<MTLCommandQueue> queue) {
     if (cb.status != MTLCommandBufferStatusCompleted) die("comb build", cb.error);
 }
 
+int gpu_device_count(void) {
+    @autoreleasepool {
+        NSArray<id<MTLDevice>> *all = MTLCopyAllDevices();
+        if (all.count > 0) return (int)all.count;
+        return MTLCreateSystemDefaultDevice() ? 1 : 0;
+    }
+}
+
 static void ensure_device(int device_index) {
     @autoreleasepool {
     id<MTLDevice> dev = nil;
